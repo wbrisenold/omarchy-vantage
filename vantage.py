@@ -46,6 +46,7 @@ def defaults() -> dict:
         "modules": {module["id"]: {"enabled": True, "installed": True, "favorite": module["id"] in {"monitor", "processes", "quick-toggles"}} for module in MODULES},
         "alerts": {"cpu": True, "temperature": True, "memory": True, "disk": True},
         "thresholds": {"cpu": 90, "temperature": 85, "memory": 90, "disk": 90},
+        "warningMessages": {},
         "shelf": [],
         "clipboard": [],
         "quickToggles": {"idle": "unknown", "nightlight": "unknown"},
@@ -136,6 +137,7 @@ def metrics() -> dict:
     disk = shutil.disk_usage("/")
     temperature = temperatures()
     threshold_state = read_state().get("thresholds", {})
+    warnings = read_state().get("warningMessages", {})
     cores = os.cpu_count() or 1
     load1 = os.getloadavg()[0]
     cpu_percent = round((load1 / cores) * 100, 1)
@@ -147,13 +149,17 @@ def metrics() -> dict:
     disk_percent = round(disk.used * 100 / disk.total, 1)
     alerts = []
     if cpu_percent >= float(threshold_state.get("cpu", 90)):
-        alerts.append({"kind": "cpu", "value": cpu_percent, "threshold": threshold_state.get("cpu", 90)})
+        msg = warnings.get("cpu", "CPU usage {value}% exceeds threshold {threshold}%".format(value=cpu_percent, threshold=threshold_state.get("cpu", 90)))
+        alerts.append({"kind": "cpu", "value": cpu_percent, "threshold": threshold_state.get("cpu", 90), "message": msg})
     if memory_percent is not None and memory_percent >= float(threshold_state.get("memory", 90)):
-        alerts.append({"kind": "memory", "value": memory_percent, "threshold": threshold_state.get("memory", 90)})
+        msg = warnings.get("memory", "Memory usage {value}% exceeds threshold {threshold}%".format(value=memory_percent, threshold=threshold_state.get("memory", 90)))
+        alerts.append({"kind": "memory", "value": memory_percent, "threshold": threshold_state.get("memory", 90), "message": msg})
     if disk_percent >= float(threshold_state.get("disk", 90)):
-        alerts.append({"kind": "disk", "value": disk_percent, "threshold": threshold_state.get("disk", 90)})
+        msg = warnings.get("disk", "Disk usage {value}% exceeds threshold {threshold}%".format(value=disk_percent, threshold=threshold_state.get("disk", 90)))
+        alerts.append({"kind": "disk", "value": disk_percent, "threshold": threshold_state.get("disk", 90), "message": msg})
     if temperature["current"] is not None and temperature["current"] >= float(threshold_state.get("temperature", 85)):
-        alerts.append({"kind": "temperature", "value": temperature["current"], "threshold": threshold_state.get("temperature", 85)})
+        msg = warnings.get("temperature", "Temperature {value}°C exceeds threshold {threshold}°C".format(value=temperature["current"], threshold=threshold_state.get("temperature", 85)))
+        alerts.append({"kind": "temperature", "value": temperature["current"], "threshold": threshold_state.get("temperature", 85), "message": msg})
     return {
         "timestamp": int(time.time()),
         "cores": cores,
@@ -235,7 +241,7 @@ def audio() -> dict:
 
 
 def volume_percent(volume: object) -> int:
-    """pactl reports per-channel levels as strings such as \"100%\"."""
+    """pactl reports per-channel levels as strings such as \\"100%\\"."""
     if not isinstance(volume, dict):
         return 0
     levels = []
@@ -512,6 +518,7 @@ def module_data(module: str, state: dict) -> object:
         return {"commands": ["Search modules, windows, clipboard and processes"]}
     if module == "settings":
         return {"thresholds": state.get("thresholds", {}), "alerts": state.get("alerts", {}),
+                "warningMessages": state.get("warningMessages", {}),
                 "onboardingComplete": state.get("onboardingComplete", False),
                 "upstream": upstream_status()}
     if module == "display":
@@ -567,8 +574,37 @@ def reboot_into_gpu_profile(target: str) -> None:
         )
 
 
-def perform_action(name: str, args: list[str], state: dict) -> None:
-    if name == "gpu-profile" and args:
+def perform_action(name: str, args: list[str], state: dict) -> dict:
+    if name == "set-warning" and len(args) >= 2:
+        kind, message = args[0], " ".join(args[1:])
+        warnings = state.setdefault("warningMessages", {})
+        warnings[kind] = message
+        write_state(state)
+        return {"ok": True, "warning": warnings.get(kind)}
+    elif name == "shelf-add" and args:
+        item = " ".join(args)[:4000]
+        state.setdefault("shelf", []).insert(0, item)
+        state["shelf"] = state["shelf"][:50]
+        write_state(state)
+        return {"ok": True, "items": state["shelf"]}
+    elif name == "shelf-remove" and args:
+        items = state.setdefault("shelf", [])
+        index = int(args[0])
+        if 0 <= index < len(items):
+            items.pop(index)
+            write_state(state)
+        return {"ok": True, "items": state["shelf"]}
+    elif name == "shelf-add-current":
+        try:
+            item = subprocess.check_output(["wl-paste", "--no-newline"], text=True, stderr=subprocess.DEVNULL, timeout=2)[:4000]
+        except (OSError, subprocess.SubprocessError):
+            item = ""
+        if item:
+            state.setdefault("shelf", []).insert(0, item)
+            state["shelf"] = state["shelf"][:50]
+            write_state(state)
+        return {"ok": True, "items": state["shelf"]}
+    elif name == "gpu-profile" and args:
         reboot_into_gpu_profile(args[0])
     elif name == "kill" and args:
         try:
@@ -592,26 +628,6 @@ def perform_action(name: str, args: list[str], state: dict) -> None:
         history = state.get("clipboard", [])
         if 0 <= int(args[0]) < len(history):
             subprocess.run(["wl-copy"], input=history[int(args[0])], text=True, check=False, timeout=2)
-    elif name == "shelf-add" and args:
-        item = " ".join(args)[:4000]
-        state.setdefault("shelf", []).insert(0, item)
-        state["shelf"] = state["shelf"][:50]
-        write_state(state)
-    elif name == "shelf-remove" and args:
-        items = state.setdefault("shelf", [])
-        index = int(args[0])
-        if 0 <= index < len(items):
-            items.pop(index)
-            write_state(state)
-    elif name == "shelf-add-current":
-        try:
-            item = subprocess.check_output(["wl-paste", "--no-newline"], text=True, stderr=subprocess.DEVNULL, timeout=2)[:4000]
-        except (OSError, subprocess.SubprocessError):
-            item = ""
-        if item:
-            state.setdefault("shelf", []).insert(0, item)
-            state["shelf"] = state["shelf"][:50]
-            write_state(state)
     elif name == "pod" and len(args) >= 2:
         subprocess.run(["podman", args[1], args[0]], check=False, timeout=8)
     elif name == "fan" and args and FAN_BACKEND:
@@ -685,8 +701,8 @@ def main() -> int:
     elif action == "search" and len(sys.argv) > 2:
         print(json.dumps(command_results(" ".join(sys.argv[2:]), state)))
     elif action == "action" and len(sys.argv) > 2:
-        perform_action(sys.argv[2], sys.argv[3:], state)
-        print(json.dumps({"ok": True}))
+        result = perform_action(sys.argv[2], sys.argv[3:], state)
+        print(json.dumps(result))
     elif action == "toggle" and len(sys.argv) > 2:
         module = sys.argv[2]
         if module in state["modules"]:
@@ -716,7 +732,15 @@ def main() -> int:
         if section in state and isinstance(state[section], dict):
             state[section][key] = value
             write_state(state)
-        print(json.dumps(state))
+            print(json.dumps(state))
+        else:
+            print(json.dumps({"ok": False, "error": f"unknown section: {section}"}))
+            return 2
+    elif action == "set-warning" and len(sys.argv) > 4:
+        kind, message = sys.argv[2], " ".join(sys.argv[3:])
+        state.setdefault("warningMessages", {})[kind] = message
+        write_state(state)
+        print(json.dumps({"ok": True, "warning": state["warningMessages"].get(kind)}))
     else:
         print(json.dumps({"ok": False, "error": "unknown action"}))
         return 2

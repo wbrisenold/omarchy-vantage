@@ -1,0 +1,29 @@
+# Third-Party Notices
+
+## Credits and Licences
+
+**Vorssaint** - original panel design and layout
+- Repository: github.com/vorssaint/vorssaint-utils
+- License: GPL-3.0-or-later
+
+**Omarchy** - shell, plugin API and bar
+- Repository: github.com/basecamp/omarchy
+
+**Quickshell** - QML runtime the panel uses
+
+**CodebuffAI/freebuff** - agent framework and runtime
+- Apache-2.0, Copyright CodebuffAI
+
+**Matt Pocock skills** - engineering skills
+- MIT license
+
+**Ponytail** - minimal complete change methodology
+- MIT license
+
+**Caveman** - terse exact reports
+- Apache-2.0
+
+**RTK** - compact command output
+- See rtk-ai repository
+
+This repository is not affiliated with Vorssaint. The name, the V mark and the code are this fork's own; the design credit belongs to Vorssaint.

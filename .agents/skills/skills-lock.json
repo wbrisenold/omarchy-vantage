@@ -1,0 +1,16 @@
+{
+  "skills": {
+    "ponytail": {
+      "version": "1.0.0",
+      "installed": true
+    },
+    "caveman": {
+      "version": "1.0.0",
+      "installed": true
+    },
+    "rTK": {
+      "version": "1.0.0",
+      "installed": true
+    }
+  }
+}
