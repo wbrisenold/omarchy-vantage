@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Install (or remove) the user timer that runs bin/upstream-check every six
+# hours. The script is the only install step; nothing outside the user's own
+# systemd config is touched.
+#
+# Usage: install-upstream-timer [--remove]
+set -euo pipefail
+
+PLUGIN_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+UNIT_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+SERVICE=ken-vantage-upstream.service
+TIMER=ken-vantage-upstream.timer
+
+if [[ ${1:-} == "--remove" ]]; then
+  systemctl --user disable --now "$TIMER" >/dev/null 2>&1 || true
+  rm -f "$UNIT_DIR/$SERVICE" "$UNIT_DIR/$TIMER"
+  systemctl --user daemon-reload
+  echo "Removed $TIMER"
+  exit 0
+fi
+
+mkdir -p "$UNIT_DIR"
+
+cat > "$UNIT_DIR/$SERVICE" <<EOF
+[Unit]
+Description=Check the Vantage plugin mirror against the upstream app
+
+[Service]
+Type=oneshot
+ExecStart=$PLUGIN_DIR/bin/upstream-check
+EOF
+
+cat > "$UNIT_DIR/$TIMER" <<EOF
+[Unit]
+Description=Periodic Vantage upstream check
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=6h
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target
+EOF
+
+systemctl --user daemon-reload
+systemctl --user enable --now "$TIMER"
+systemctl --user start "$SERVICE" || true
+systemctl --user --no-pager status "$TIMER" | head -4

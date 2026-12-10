@@ -1,0 +1,234 @@
+#!/bin/bash
+# Connection identity for the My Network panel: which MAC address the network
+# sees, and a rotate action that also asks DHCP for a fresh lease.
+#
+#   net-identity --list                 "<mode>\t<mac>\t<ip>\t<iface>". No root.
+#   net-identity permanent|stable|random  Set the MAC policy on every
+#                                       Wi-Fi and Ethernet profile.
+#   net-identity rotate                 New random MAC + new DHCP client id on
+#                                       the active connection, the DHCP
+#                                       hostname suppressed, then reconnect,
+#                                       which is what actually moves the IP.
+#
+# Changing a MAC needs root, so the writing paths re-exec themselves through
+# sudo/pkexec the same way omarchy-dns does.
+
+set -euo pipefail
+
+if (( EUID == 0 )); then
+  export PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin
+fi
+
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+
+active_uuid() {
+  nmcli -t -e no -f UUID,DEVICE connection show --active 2>/dev/null \
+    | awk -F: '$2 != "" { print $1; exit }'
+}
+
+active_device() {
+  nmcli -t -e no -f DEVICE,STATE device status 2>/dev/null \
+    | awk -F: '$2 == "connected" { print $1; exit }'
+}
+
+connection_type() {
+  nmcli -t -e no -g connection.type connection show "$1" 2>/dev/null || true
+}
+
+# Only the three policies the panel offers are reported. Nothing set means
+# NetworkManager's own default, "preserve" (the hardware address), which is
+# what "permanent" means here; an explicit MAC reads as unknown so no pill
+# pretends to be active.
+current_mode() {
+  local uuid type value
+  uuid=$(active_uuid)
+  [[ -n $uuid ]] || return 0
+  case $(connection_type "$uuid") in
+    802-11-wireless) value=$(nmcli -t -e no -g 802-11-wireless.cloned-mac-address connection show "$uuid" 2>/dev/null || true) ;;
+    802-3-ethernet) value=$(nmcli -t -e no -g 802-3-ethernet.cloned-mac-address connection show "$uuid" 2>/dev/null || true) ;;
+    *) return 0 ;;
+  esac
+  case $value in
+    random) echo random ;;
+    stable | stable-ssid) echo stable ;;
+    permanent | preserve | "") echo permanent ;;
+  esac
+}
+
+describe_active() {
+  local dev mac ip
+  dev=$(active_device)
+  if [[ -z $dev ]]; then
+    printf '\t\t\t\n'
+    return 0
+  fi
+  mac=$(cat "/sys/class/net/$dev/address" 2>/dev/null || true)
+  ip=$(ip -4 -o addr show dev "$dev" 2>/dev/null | awk '{ print $4 }' | cut -d/ -f1 | head -1)
+  printf '%s\t%s\t%s\t%s\n' "$(current_mode)" "$mac" "${ip:-}" "$dev"
+}
+
+# nmcli here is the system client; the profiles it edits are the user's own.
+each_connection() {
+  nmcli -t -e no -f UUID,TYPE connection show 2>/dev/null
+}
+
+set_mode() {
+  local mode=$1 value uuid type wifi_value
+  case $mode in
+    permanent) value=permanent ;;
+    stable) value=stable ;;
+    random) value=random ;;
+    *)
+      echo "net-identity: unknown mode: $mode" >&2
+      exit 2
+      ;;
+  esac
+
+  while IFS=: read -r uuid type; do
+    [[ -n $uuid ]] || continue
+    case $type in
+      802-11-wireless)
+        # stable-ssid is the Wi-Fi flavour of "stable": one address per network
+        # rather than one per profile, which is what keeps a coffee shop from
+        # linking visits across profiles.
+        if [[ $mode == stable ]]; then wifi_value=stable-ssid; else wifi_value=$value; fi
+        nmcli connection modify "$uuid" 802-11-wireless.cloned-mac-address "$wifi_value" >/dev/null
+        # A leftover random client id from a rotate would keep moving the IP
+        # under a policy that did not ask for it.
+        nmcli connection modify "$uuid" ipv4.dhcp-client-id "" >/dev/null
+        ;;
+      802-3-ethernet)
+        nmcli connection modify "$uuid" 802-3-ethernet.cloned-mac-address "$value" >/dev/null
+        nmcli connection modify "$uuid" ipv4.dhcp-client-id "" >/dev/null
+        ;;
+      *) continue ;;
+    esac
+
+    if [[ $mode == permanent ]]; then
+      # A normal identity again: hostname advertised, DUID from the machine.
+      nmcli connection modify "$uuid" ipv4.dhcp-send-hostname yes ipv6.dhcp-send-hostname yes ipv6.dhcp-duid "" >/dev/null
+    else
+      # Quiet by default: no name in the DHCP request, and a DUID taken from
+      # the link address so it moves with the cloned MAC instead of naming
+      # the machine through /etc/machine-id.
+      nmcli connection modify "$uuid" ipv4.dhcp-send-hostname no ipv6.dhcp-send-hostname no ipv6.dhcp-duid ll >/dev/null
+    fi
+  done < <(each_connection)
+
+  nmcli general reload conf >/dev/null 2>&1 || true
+  echo "$mode"
+}
+
+# RFC 2132 option 61. Type 0 means "not a hardware address", which is what
+# this is — NM's own "stable" policy emits type 0 too. Type 1 with bytes that
+# do not match the frame's source MAC is the shape of a spoofing tool.
+fresh_client_id() {
+  printf '00:%s\n' "$(od -An -N8 -tx1 /dev/urandom | tr -s ' ' | sed 's/^ //; s/ /:/g')"
+}
+
+rotate() {
+  local uuid dev type old_mac old_ip new_mac new_ip deadline
+  IFS=: read -r uuid dev < <(nmcli -t -e no -f UUID,DEVICE connection show --active 2>/dev/null | awk -F: '$2 != "" { print $1":"$2; exit }')
+  if [[ -z ${uuid:-} ]]; then
+    echo "net-identity: nothing is connected" >&2
+    exit 1
+  fi
+
+  old_mac=$(cat "/sys/class/net/$dev/address" 2>/dev/null || true)
+  old_ip=$(ip -4 -o addr show dev "$dev" 2>/dev/null | awk '{ print $4 }' | cut -d/ -f1 | head -1)
+
+  case $(connection_type "$uuid") in
+    802-11-wireless) nmcli connection modify "$uuid" 802-11-wireless.cloned-mac-address random >/dev/null ;;
+    802-3-ethernet) nmcli connection modify "$uuid" 802-3-ethernet.cloned-mac-address random >/dev/null ;;
+  esac
+
+  # The MAC alone often returns the same address: the DHCP server keys the
+  # lease on the client id, so a new id is what moves the IP.
+  #
+  # It has to be a real value. NetworkManager's only client-id policies are
+  # mac, perm-mac, duid, ipv6-duid, stable and none; "random" is not one of
+  # them, so it is sent literally as the id (00:"random") and never changes
+  # between rotations. A type-1 id with fresh random bytes does.
+  nmcli connection modify "$uuid" ipv4.dhcp-client-id "$(fresh_client_id)" >/dev/null
+
+  # The DHCP hostname is a stable name the server can match across any MAC or
+  # client id, so a rotation that keeps sending it changes nothing it can key
+  # on. "Permanent" switches it back on.
+  nmcli connection modify "$uuid" ipv4.dhcp-send-hostname no >/dev/null
+
+  # Same reasoning as the hostname: the DHCPv6 DUID is normally derived from
+  # /etc/machine-id, and DHCPv6 has its own hostname option, so both would name
+  # the machine across any new MAC.
+  nmcli connection modify "$uuid" ipv6.dhcp-duid ll ipv6.dhcp-send-hostname no >/dev/null
+
+  # Reconnecting is the only way a cloned MAC takes effect.
+  nmcli connection down "$uuid" >/dev/null 2>&1 || true
+  sleep 1
+  if [[ -n ${dev:-} ]]; then
+    nmcli device connect "$dev" >/dev/null 2>&1 || nmcli connection up "$uuid" >/dev/null || true
+  else
+    nmcli connection up "$uuid" >/dev/null 2>&1 || true
+  fi
+
+  # Report what the interface really ended up with, not what was asked for:
+  # the adapter can refuse the address, and the server can hand back the lease
+  # it already had for this AP.
+  #
+  #   rotate\t<mac>\t<ip>\t<iface>\t<new-ip|same-ip|mac-unchanged|offline>
+  deadline=$((SECONDS + 25))
+  while (( SECONDS < deadline )); do
+    new_mac=$(cat "/sys/class/net/$dev/address" 2>/dev/null || true)
+    new_ip=$(ip -4 -o addr show dev "$dev" 2>/dev/null | awk '{ print $4 }' | cut -d/ -f1 | head -1)
+    if [[ -n $new_ip && $new_mac != "$old_mac" ]]; then
+      # A new MAC with the same address means the server ties the lease to the
+      # access point or port rather than to this machine.
+      if [[ $new_ip == "$old_ip" ]]; then
+        printf 'rotate\t%s\t%s\t%s\tsame-ip\n' "$new_mac" "$new_ip" "$dev"
+        exit 3
+      fi
+      printf 'rotate\t%s\t%s\t%s\tnew-ip\n' "$new_mac" "$new_ip" "$dev"
+      exit 0
+    fi
+    sleep 1
+  done
+
+  new_mac=$(cat "/sys/class/net/$dev/address" 2>/dev/null || true)
+  new_ip=$(ip -4 -o addr show dev "$dev" 2>/dev/null | awk '{ print $4 }' | cut -d/ -f1 | head -1)
+  if [[ -z $new_ip ]]; then
+    printf 'rotate\t%s\t\t%s\toffline\n' "$new_mac" "$dev"
+    exit 1
+  fi
+  if [[ $new_mac == "$old_mac" ]]; then
+    printf 'rotate\t%s\t%s\t%s\tmac-unchanged\n' "$new_mac" "$new_ip" "$dev"
+    exit 4
+  fi
+  printf 'rotate\t%s\t%s\t%s\tsame-ip\n' "$new_mac" "$new_ip" "$dev"
+  exit 3
+}
+
+if [[ ${1:-} == "--list" ]]; then
+  describe_active
+  exit 0
+fi
+
+case "${1:-}" in
+  permanent | stable | random | rotate) ;;
+  *)
+    echo "Usage: net-identity --list | net-identity permanent|stable|random|rotate" >&2
+    exit 1
+    ;;
+esac
+
+# Everything below writes connection profiles.
+if (( EUID != 0 )); then
+  if [[ -t 0 ]] || sudo -n true 2>/dev/null; then
+    exec sudo "$SELF" "$@"
+  else
+    exec pkexec "$SELF" "$@"
+  fi
+fi
+
+case "$1" in
+  rotate) rotate ;;
+  *) set_mode "$1" ;;
+esac

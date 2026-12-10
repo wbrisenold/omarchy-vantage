@@ -1,0 +1,212 @@
+#!/bin/bash
+# Privacy DNS presets for the My Network panel: real DNS-over-TLS, not just a
+# different plaintext resolver.
+#
+#   dot-dns --list     "<id>\t<label>\t<note>\t<active>" per preset. No root.
+#   dot-dns <id>       Apply that preset with strict DoT. Needs root: re-execs
+#                      itself through sudo/pkexec, like omarchy-dns does.
+#
+# The catalog mirrors the encrypted-DNS pickers people know from iOS/macOS
+# (DNSecure): each entry is a resolver plus the variant of it that blocks a
+# particular category, so the label says what it filters.
+
+set -euo pipefail
+
+if (( EUID == 0 )); then
+  export PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin
+fi
+
+NM_CONF=/etc/NetworkManager/conf.d/20-omarchy-dns.conf
+RESOLVED=/etc/systemd/resolved.conf
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+
+# id|label|note|DoT hostname|IPv4 servers|IPv6 servers
+PRESETS=(
+  "quad9|Quad9|Blocks malware · dns.quad9.net|dns.quad9.net|9.9.9.9 149.112.112.112|2620:fe::fe 2620:fe::9"
+  "quad9-open|Quad9 Unfiltered|Blocks nothing · dns10.quad9.net|dns10.quad9.net|9.9.9.10 149.112.112.10|2620:fe::10 2620:fe::fe:10"
+  "cloudflare-malware|1.1.1.1 · Block Malware|Cloudflare, malware only · security.cloudflare-dns.com|security.cloudflare-dns.com|1.1.1.2 1.0.0.2|2606:4700:4700::1112 2606:4700:4700::1002"
+  "adguard|AdGuard|Blocks ads and trackers · dns.adguard-dns.com|dns.adguard-dns.com|94.140.14.14 94.140.15.15|2a10:50c0::ad1:ff 2a10:50c0::ad2:ff"
+  "adguard-open|AdGuard Unfiltered|Blocks nothing · unfiltered.adguard-dns.com|unfiltered.adguard-dns.com|94.140.14.140 94.140.14.141|2a10:50c0::1:ff 2a10:50c0::2:ff"
+  "libredns|LibreDNS|No logs, no ECS · dot.libredns.gr|dot.libredns.gr|116.202.176.26|"
+  "ffmuc|Freifunk München|Nonprofit, Germany · dot.ffmuc.net|dot.ffmuc.net|5.1.66.255 185.150.99.255|2001:678:e68:f000:: 2001:678:ed0:f000::"
+)
+
+resolved_value() {
+  awk -F= -v key="$1" '
+    /^[[:space:]]*#/ { next }
+    $1 ~ "^[[:space:]]*" key "[[:space:]]*$" {
+      value = $0
+      sub(/^[^=]*=/, "", value)
+      print value
+      exit
+    }
+  ' "$RESOLVED" 2>/dev/null || true
+}
+
+# Which preset is in force. A plaintext provider written by omarchy-dns looks
+# like ours in DNS= terms, so the strict-DoT marker has to be there too.
+active_preset() {
+  local dns tls entry id host
+  dns=$(resolved_value DNS)
+  tls=$(resolved_value DNSOverTLS)
+  [[ -n $dns && ${tls,,} == yes ]] || return 0
+  for entry in "${PRESETS[@]}"; do
+    IFS='|' read -r id _ _ host _ _ <<<"$entry"
+    if [[ $dns == *"#$host"* ]]; then
+      echo "$id"
+      return 0
+    fi
+  done
+}
+
+find_preset() {
+  local entry id
+  for entry in "${PRESETS[@]}"; do
+    IFS='|' read -r id _ <<<"$entry"
+    if [[ $id == "$1" ]]; then
+      printf '%s\n' "$entry"
+      return 0
+    fi
+  done
+  return 1
+}
+
+write_networkmanager_dns() {
+  install -d -m 0755 "$(dirname "$NM_CONF")"
+  cat >"$NM_CONF" <<EOF
+# Managed by ken.vantage dot-dns. Pick DHCP in the network panel to clear it.
+[global-dns]
+
+[global-dns-domain-*]
+servers=$1
+EOF
+}
+
+set_connection_dns() {
+  local uuid type
+  while IFS=: read -r uuid type; do
+    [[ -n $uuid ]] || continue
+    case "$type" in
+      802-11-wireless|802-3-ethernet) ;;
+      *) continue ;;
+    esac
+    nmcli connection modify "$uuid" \
+      ipv4.ignore-auto-dns yes \
+      ipv4.dns "$1" \
+      ipv6.ignore-auto-dns yes \
+      ipv6.dns "$2" \
+      >/dev/null
+  done < <(nmcli -t -f UUID,TYPE connection show)
+}
+
+reload_dns_stack() {
+  local device type state
+  if systemctl is-active --quiet NetworkManager.service 2>/dev/null; then
+    nmcli general reload conf >/dev/null 2>&1 || systemctl reload NetworkManager.service 2>/dev/null || true
+    while IFS=: read -r device type state; do
+      [[ -n $device && $state == connected ]] || continue
+      case "$type" in
+        wifi|ethernet) nmcli device reapply "$device" >/dev/null 2>&1 || true ;;
+      esac
+    done < <(nmcli -t -f DEVICE,TYPE,STATE device status)
+  fi
+
+  systemctl reload systemd-resolved.service 2>/dev/null || systemctl restart systemd-resolved.service
+
+  if systemctl is-active --quiet NetworkManager.service 2>/dev/null; then
+    nmcli general reload dns-full >/dev/null 2>&1 || true
+  fi
+}
+
+apply_preset() {
+  local preset id label note host v4 v6 dns_list servers plain fallback
+  preset=$(find_preset "$1") || {
+    echo "dot-dns: unknown preset: $1" >&2
+    exit 2
+  }
+  IFS='|' read -r id label note host v4 v6 <<<"$preset"
+
+  dns_list=""
+  plain=""
+  for server in $v4 $v6; do
+    dns_list+="${dns_list:+ }$server#$host"
+    plain+="${plain:+ }$server"
+  done
+
+  # A fallback that is also encrypted, so a resolver outage cannot silently
+  # drop the machine back to plaintext. Never the preset itself.
+  if [[ $id == quad9* ]]; then
+    fallback="1.1.1.1#cloudflare-dns.com 1.0.0.1#cloudflare-dns.com"
+  else
+    fallback="9.9.9.9#dns.quad9.net 149.112.112.112#dns.quad9.net"
+  fi
+
+  write_networkmanager_dns "$plain"
+  set_connection_dns "$v4" "$v6"
+
+  # Mirrors what omarchy-dns writes, so switching back to one of its providers
+  # replaces this file cleanly instead of fighting a drop-in.
+  cat >"$RESOLVED" <<EOF
+[Resolve]
+DNS=$dns_list
+FallbackDNS=$fallback
+DNSOverTLS=yes
+EOF
+
+  reload_dns_stack
+  echo "$id"
+}
+
+if [[ ${1:-} == "--list" ]]; then
+  active=$(active_preset)
+  for entry in "${PRESETS[@]}"; do
+    IFS='|' read -r id label note _ _ _ <<<"$entry"
+    printf '%s\t%s\t%s\t%s\n' "$id" "$label" "$note" "$([[ $id == "$active" ]] && echo 1 || echo 0)"
+  done
+  exit 0
+fi
+
+if [[ -z ${1:-} || $1 == -* ]]; then
+  echo "Usage: dot-dns --list | dot-dns <preset-id> | dot-dns off" >&2
+  exit 1
+fi
+
+# Everything below writes system DNS configuration.
+if (( EUID != 0 )); then
+  if [[ -t 0 ]] || sudo -n true 2>/dev/null; then
+    exec sudo "$SELF" "$@"
+  else
+    exec pkexec "$SELF" "$@"
+  fi
+fi
+
+# "off" puts the machine back on the network's own resolvers: drop the
+# drop-in, clear the per-connection overrides, and stop requiring DoT.
+clear_preset() {
+  local uuid type
+  rm -f "$NM_CONF"
+  while IFS=: read -r uuid type; do
+    [[ -n $uuid ]] || continue
+    case "$type" in
+      802-11-wireless|802-3-ethernet) ;;
+      *) continue ;;
+    esac
+    nmcli connection modify "$uuid" \
+      ipv4.ignore-auto-dns no ipv4.dns "" \
+      ipv6.ignore-auto-dns no ipv6.dns "" >/dev/null
+  done < <(nmcli -t -f UUID,TYPE connection show)
+  cat >"$RESOLVED" <<EOF
+[Resolve]
+DNS=
+FallbackDNS=
+DNSOverTLS=no
+EOF
+  reload_dns_stack
+  echo off
+}
+
+if [[ $1 == off ]]; then
+  clear_preset
+else
+  apply_preset "$1"
+fi

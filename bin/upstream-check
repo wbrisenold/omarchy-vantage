@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Scheduled entry point (systemd --user timer). Runs the upstream check, then,
+# when the real Vorssaint moved, leaves a trigger for the update agent:
+#
+#   ~/.local/state/omarchy/vantage/update-available   flag file
+#   ~/.local/state/omarchy/vantage/upstream-check.json full JSON result
+#
+# It also posts a desktop notification and, if present and executable, runs
+#   ~/.config/omarchy/vantage/on-upstream-update.sh
+# with the JSON on stdin. That hook is the place to hand off to an agent.
+#
+# Always exits 0 unless the check itself could not run, so the timer does not
+# look broken when an update is waiting. Set UPSTREAM_FILE to test another pin.
+set -uo pipefail
+
+PLUGIN_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/vantage
+FLAG=$STATE_DIR/update-available
+HOOK=${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/vantage/on-upstream-update.sh
+
+json=$("$PLUGIN_DIR/bin/check-upstream" --json)
+rc=$?
+
+if [[ $rc -eq 2 ]]; then
+  echo "upstream-check: check failed" >&2
+  exit 1
+fi
+
+mkdir -p "$STATE_DIR"
+if jq -e '.updateAvailable == true' <<<"$json" >/dev/null 2>&1; then
+  latest=$(jq -r '.latestRelease // "newer"' <<<"$json")
+  behind=$(jq -r '.commitsBehind // 0' <<<"$json")
+  files=$(jq -r '.uiChanges | length' <<<"$json")
+  printf '%s\n' "$json" > "$FLAG"
+  if command -v notify-send >/dev/null; then
+    notify-send -a Vantage "Vantage: Vorssaint update available" \
+      "$latest is out · panel mirror is $behind commits behind · $files UI files changed" \
+      >/dev/null 2>&1 || true
+  fi
+  if [[ -x $HOOK ]]; then
+    printf '%s\n' "$json" | "$HOOK" >/dev/null 2>&1 || true
+  fi
+  echo "upstream-check: $latest available ($behind commits behind)"
+else
+  rm -f "$FLAG"
+  echo "upstream-check: up to date"
+fi
+exit 0

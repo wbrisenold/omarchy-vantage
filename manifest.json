@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "id": "ken.vantage",
+  "name": "Vantage",
+  "version": "3.4.6",
+  "author": "ken",
+  "description": "A unified Omarchy control center for system plugins and workflows, tracking the Vorssaint menu panel.",
+  "license": "GPL-3.0-or-later",
+  "homepage": "https://github.com/vorssaint/vorssaint-utils",
+  "upstream": {
+    "repo": "https://github.com/vorssaint/vorssaint-utils",
+    "pinned": "v3.4.6",
+    "commit": "d24527c3450916ff1fec456468f1af73344008f2",
+    "check": "bin/check-upstream --json"
+  },
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Vantage",
+    "description": "Open related system tools from one categorized panel.",
+    "category": "System",
+    "defaultSection": "right",
+    "allowMultiple": false
+  }
+}

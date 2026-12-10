@@ -1,0 +1,66 @@
+#!/bin/bash
+
+# omarchy:summary=Set the Limine default entry for a GPU boot profile and reboot.
+# omarchy:args=<amd|intel> [--check]
+# omarchy:requires-sudo=true
+
+# Boots the next start on the chosen Limine entry and makes that entry the
+# default. The session-restore service reopens the apps saved before the reboot
+# because both entries carry their own session_restore= marker.
+#
+#   amd    Omarchy/linux-t2-amd  Radeon available (USB-C displays)
+#   intel  Omarchy/linux-t2      Intel only (apple_gmux.force_igd=1)
+
+set -euo pipefail
+
+target=${1:-}
+check=${2:-}
+case $target in
+amd) entry="Omarchy/linux-t2-amd" ;;
+intel) entry="Omarchy/linux-t2" ;;
+*)
+  echo "Usage: omarchy-gpu-profile <amd|intel> [--check]" >&2
+  exit 2
+  ;;
+esac
+
+conf=""
+for candidate in /boot/limine.conf /boot/EFI/limine/limine.conf /efi/limine.conf; do
+  [[ -f $candidate ]] && conf=$candidate && break
+done
+if [[ -z $conf ]]; then
+  echo "limine.conf not found; the boot loader is not Limine" >&2
+  exit 1
+fi
+
+sub=${entry#*/}
+if ! grep -qE "^[[:space:]]*/{1,}${sub}[[:space:]]*$" "$conf"; then
+  echo "Boot entry '$entry' is missing from $conf" >&2
+  exit 1
+fi
+
+if [[ $check == "--check" ]]; then
+  echo "config: $conf"
+  echo "entry: $entry"
+  grep -nE "^[[:space:]]*default_entry:" "$conf" || echo "default_entry: not set"
+  exit 0
+fi
+
+# Keep the original once, so a manual edit is always recoverable.
+[[ -f $conf.before-gpu-profile ]] || cp -p "$conf" "$conf.before-gpu-profile"
+
+stage=$(mktemp "$(dirname "$conf")/.limine.conf.XXXXXX")
+trap 'rm -f "$stage" "$stage.new"' EXIT
+grep -vE "^[[:space:]]*default_entry:" "$conf" >"$stage"
+# Limine reads global options only before the first entry, so put it first.
+{
+  printf 'default_entry: %s\n' "$entry"
+  cat "$stage"
+} >"$stage.new"
+chmod --reference="$conf" "$stage.new"
+chown --reference="$conf" "$stage.new"
+mv -f "$stage.new" "$conf"
+sync
+
+echo "Next boot: $entry"
+systemctl reboot --no-wall

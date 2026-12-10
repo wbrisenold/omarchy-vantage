@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "repo": "https://github.com/vorssaint/vorssaint-utils",
+  "api": "https://api.github.com/repos/vorssaint/vorssaint-utils",
+  "pinned": {
+    "version": "v3.4.6",
+    "commit": "d24527c3450916ff1fec456468f1af73344008f2",
+    "released": "2026-12-06T03:06:00Z",
+    "mirrored": "2026-12-09"
+  },
+  "mirrors": [
+    "Sources/Vorssaint/UI/MenuPanel/MenuPanelView.swift",
+    "Sources/Vorssaint/UI/MenuPanel/PanelLayout.swift",
+    "Sources/Vorssaint/UI/MenuPanel/SystemSection.swift",
+    "Sources/Vorssaint/UI/MenuPanel/QuickControlsSection.swift",
+    "Sources/Vorssaint/UI/MenuPanel/UtilitiesSection.swift",
+    "Sources/Vorssaint/UI/Theme.swift",
+    "Resources/Brand/logo.png",
+    "docs/assets/readme/panel-system.png",
+    "docs/assets/readme/panel-controls.png",
+    "docs/assets/readme/panel-utilities.png"
+  ],
+  "watch": [
+    "Sources/Vorssaint/UI/MenuPanel/",
+    "Sources/Vorssaint/UI/Theme.swift",
+    "Resources/Brand/"
+  ],
+  "check": "bin/check-upstream --json",
+  "trigger": {
+    "timer": "ken-vantage-upstream.timer",
+    "install": "bin/install-upstream-timer",
+    "statusFile": "~/.local/state/omarchy/vantage/upstream-check.json",
+    "flagFile": "~/.local/state/omarchy/vantage/update-available",
+    "hook": "~/.config/omarchy/vantage/on-upstream-update.sh"
+  },
+  "updatePrompt": "This Omarchy plugin is Vantage: it tracks the Vorssaint menu panel's features, not its branding. Run bin/check-upstream --json. If updateAvailable is true: read the listed uiChanges at the new upstream commit, re-port the layout and affected sections in Panel.qml (332px card, 12px padding, icon tabs, uppercase section labels, per-item cards, switches, Settings/Quit footer), keep the Vantage name and the V mark in assets/brandmark.svg (never copy upstream logo art or wordmark), update pinned version/commit in upstream.json and the version in manifest.json, then run omarchy plugin validate, restart the shell, open the panel and check the journal for QML warnings."
+}

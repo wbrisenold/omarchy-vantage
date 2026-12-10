@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# Compare the Vorssaint snapshot this plugin mirrors with the live upstream
+# repository, so an update checker (or an agent) can tell when the real app
+# moved. The pinned release and commit live in upstream.json.
+#
+# Usage: check-upstream [--json|--brief] [--exit-code]
+#   --json       machine-readable result (what the agent reads)
+#   --brief      one line, for a poller or a status row
+#   --exit-code  exit 10 when upstream moved (opt-in, for `if`-style pollers)
+#   default      a short human summary
+#
+# Exit codes: 0 in sync, 2 the check could not run. With --exit-code, 10 means
+# upstream moved. The default stays 0 on a plain check so a cron job or a
+# systemd wrapper is not marked failed just because an update is ready.
+# A cache is written to ~/.local/state/omarchy/vantage/upstream-check.json
+# and is still printed (marked stale) when the network is unavailable.
+# Set UPSTREAM_FILE=<path> to check against another pin (used by tests).
+set -uo pipefail
+
+PLUGIN_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+PIN_FILE=${UPSTREAM_FILE:-$PLUGIN_DIR/upstream.json}
+STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/vantage
+CACHE=$STATE_DIR/upstream-check.json
+
+mode=human
+exit_on_update=false
+for arg in "$@"; do
+  case $arg in
+    --json) mode=json ;;
+    --brief) mode=brief ;;
+    --exit-code) exit_on_update=true ;;
+    -h|--help) echo "Usage: check-upstream [--json|--brief] [--exit-code]"; exit 0 ;;
+    *) echo "check-upstream: unknown option $arg" >&2; exit 2 ;;
+  esac
+done
+
+command -v jq >/dev/null || { echo "check-upstream: jq is required" >&2; exit 2; }
+command -v curl >/dev/null || { echo "check-upstream: curl is required" >&2; exit 2; }
+[[ -f $PIN_FILE ]] || { echo "check-upstream: missing $PIN_FILE" >&2; exit 2; }
+
+repo=$(jq -r '.repo // empty' "$PIN_FILE")
+api=$(jq -r '.api // empty' "$PIN_FILE")
+pinned_version=$(jq -r '.pinned.version // empty' "$PIN_FILE")
+pinned_commit=$(jq -r '.pinned.commit // empty' "$PIN_FILE")
+[[ -n $repo && -n $api && -n $pinned_version && -n $pinned_commit ]] || {
+  echo "check-upstream: upstream.json is incomplete" >&2
+  exit 2
+}
+
+emit_error() {
+  local message=$1
+  local payload
+  # A minute of bad network must not erase a good result: keep the last known
+  # answer and mark it stale, so the panel shows "check failed" on top of real
+  # data instead of pretending upstream vanished.
+  if [[ -f $CACHE ]] && jq -e '.latestRelease != null' "$CACHE" >/dev/null 2>&1; then
+    payload=$(jq --arg message "$message" '. + {error: $message, stale: true, checkedAt: (now | floor)}' "$CACHE")
+  else
+    payload=$(jq -n \
+      --arg repo "$repo" \
+      --arg pinned "$pinned_version" \
+      --arg message "$message" \
+      '{repo: $repo, pinned: $pinned, latestRelease: null, latestCommit: null,
+        commitsBehind: null, uiChanges: [], updateAvailable: false,
+        error: $message, stale: null, checkedAt: (now | floor)}')
+  fi
+  # A pin override (tests, another checkout) must not overwrite the shared
+  # cache the panel and the update checker read.
+  if [[ -z ${UPSTREAM_FILE:-} ]]; then
+    mkdir -p "$STATE_DIR" 2>/dev/null && printf '%s\n' "$payload" > "$CACHE" 2>/dev/null || true
+  fi
+  if [[ $mode == json ]]; then printf '%s\n' "$payload"
+  else echo "check-upstream: $message" >&2; fi
+  exit 2
+}
+
+auth=()
+[[ -n ${GITHUB_TOKEN:-} ]] && auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
+
+release=$(curl -fsSL --max-time 10 "${auth[@]}" -H "Accept: application/vnd.github+json" \
+  "$api/releases/latest" 2>/dev/null) || emit_error "cannot reach $api"
+latest_version=$(jq -r '.tag_name // empty' <<<"$release")
+[[ -n $latest_version ]] || emit_error "upstream has no release tag"
+
+commit_json=$(curl -fsSL --max-time 10 "${auth[@]}" -H "Accept: application/vnd.github+json" \
+  "$api/commits/main" 2>/dev/null) || emit_error "cannot read the upstream main branch"
+latest_commit=$(jq -r '.sha // empty' <<<"$commit_json")
+latest_date=$(jq -r '.commit.committer.date // empty' <<<"$commit_json")
+[[ -n $latest_commit ]] || emit_error "upstream main has no commit"
+
+compare="{}"
+if [[ $latest_commit != "$pinned_commit" ]]; then
+  compare=$(curl -fsSL --max-time 10 "${auth[@]}" -H "Accept: application/vnd.github+json" \
+    "$api/compare/$pinned_commit...$latest_commit" 2>/dev/null) || compare="{}"
+  # GitHub answers 404 when the base is an annotated tag object rather than a
+  # commit; retry by tag name so an older pin still produces a file list.
+  if ! jq -e '.ahead_by != null' <<<"$compare" >/dev/null 2>&1; then
+    compare=$(curl -fsSL --max-time 10 "${auth[@]}" -H "Accept: application/vnd.github+json" \
+      "$api/compare/$pinned_version...$latest_commit" 2>/dev/null) || compare="{}"
+  fi
+fi
+commits_behind=$(jq -r '.ahead_by // 0' <<<"$compare" 2>/dev/null || echo 0)
+
+# Only the files this plugin actually mirrors count as UI drift.
+watch=$(jq -r '.watch[]? // empty' "$PIN_FILE")
+ui_changes=$(jq -r '.files[]?.filename // empty' <<<"$compare" 2>/dev/null |
+  grep -F -f <(printf '%s\n' "$watch") 2>/dev/null | head -20)
+
+update_available=false
+[[ $latest_version != "$pinned_version" || $commits_behind -gt 0 ]] && update_available=true
+
+payload=$(jq -n \
+  --arg repo "$repo" \
+  --arg pinned "$pinned_version" \
+  --arg pinnedCommit "$pinned_commit" \
+  --arg latest "$latest_version" \
+  --arg latestCommit "$latest_commit" \
+  --arg latestDate "$latest_date" \
+  --argjson behind "$commits_behind" \
+  --arg files "$ui_changes" \
+  --argjson update "$update_available" \
+  '{repo: $repo, pinned: $pinned, pinnedCommit: $pinnedCommit,
+    latestRelease: $latest, latestCommit: $latestCommit, latestDate: $latestDate,
+    commitsBehind: $behind,
+    uiChanges: ($files | split("\n") | map(select(length > 0))),
+    updateAvailable: $update, error: null, checkedAt: (now | floor),
+    releaseUrl: ($repo + "/releases/tag/" + $latest)}')
+
+if [[ -z ${UPSTREAM_FILE:-} ]]; then
+  mkdir -p "$STATE_DIR" 2>/dev/null && printf '%s\n' "$payload" > "$CACHE" 2>/dev/null || true
+fi
+
+if [[ $update_available == true && $exit_on_update == true ]]; then rc=10; else rc=0; fi
+
+case $mode in
+  json) printf '%s\n' "$payload" ;;
+  brief)
+    if [[ $update_available == true ]]; then
+      ui_count=$(printf '%s\n' "$ui_changes" | grep -c . || true)
+      echo "ken.vantage upstream: UPDATE $latest_version (behind $commits_behind commits, $ui_count UI changes) — run the agent with upstream.json updatePrompt"
+    else
+      echo "ken.vantage upstream: up to date at $pinned_version"
+    fi
+    ;;
+  *)
+    echo "Vorssaint upstream: $repo"
+    echo "  pinned:  $pinned_version ($pinned_commit)"
+    echo "  latest:  $latest_version ($latest_commit)"
+    if [[ $update_available == true ]]; then
+      echo "  status:  UPDATE AVAILABLE — $commits_behind commits behind"
+      if [[ -n $ui_changes ]]; then
+        echo "  UI files:"
+        printf '    %s\n' $ui_changes
+      fi
+      echo "  next:    $repo/compare/$pinned_commit...$latest_commit"
+    else
+      echo "  status:  up to date"
+    fi
+    ;;
+esac
+exit $rc
