@@ -2,6 +2,10 @@
 
 # Vantage for Omarchy
 
+<p align="center">
+  <a href="https://github.com/wbrisenold/omarchy-vantage"><img src="https://socialify.git.ci/wbrisenold/omarchy-vantage/image?description=1&font=Inter&language=1&name=1&owner=1&pattern=Solid&theme=Dark" alt="Vantage for Omarchy" width="640"></a>
+</p>
+
 A control centre in the Omarchy bar, in the spirit of Vorssaint's menu panel: one icon opens system stats, network, audio, processes, display controls and small utilities, all inside a single card that follows the Omarchy theme.
 
 ![Vantage system tab](screenshots/system.png)
