@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "ken.vantage",
   "name": "Vantage",
-  "version": "3.4.6",
+  "version": "3.4.7",
   "author": "ken",
   "description": "A unified Omarchy control center for system plugins and workflows, tracking the Vorssaint menu panel.",
   "license": "GPL-3.0-or-later",
@@ -10,7 +10,7 @@
   "upstream": {
     "repo": "https://github.com/vorssaint/vorssaint-utils",
     "pinned": "v3.4.6",
-    "commit": "d24527c3450916ff1fec456468f1af73344008f2",
+    "commit": "e8ed184cc26b77bf198dce11f337ce4852c125ac",
     "check": "bin/check-upstream --json"
   },
   "kinds": [
