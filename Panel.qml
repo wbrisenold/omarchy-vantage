@@ -556,6 +556,12 @@ Panel {
     }
     if (root.activeModule === "fan") {
       if (m.max_temp !== undefined) rows.push({ glyph: "󰈸", title: "Temperature", caption: "Hottest sensor", value: Math.round(Number(m.max_temp)) + "°C", kind: "value" })
+      // Live RPM when the fan backend reports it; the mode switch stays below.
+      var fans = Array.isArray(m.fans) ? m.fans : []
+      for (var fr = 0; fr < fans.length; fr++) {
+        var fanRow = fans[fr] || ({})
+        rows.push({ glyph: "󰈐", title: String(fanRow.name || fanRow.label || "Fan " + (fr + 1)), caption: "Live speed", value: Number(fanRow.rpm || 0) + " RPM", kind: "value" })
+      }
       var modes = ["firmware", "quiet", "balanced", "max", "auto"]
       for (var f = 0; f < modes.length; f++)
         rows.push({ glyph: "󰈐", title: modes[f].charAt(0).toUpperCase() + modes[f].slice(1), caption: "Cooling mode", kind: "action", act: "fan", arg: modes[f] })
