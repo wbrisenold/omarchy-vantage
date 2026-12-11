@@ -138,7 +138,11 @@ def battery_state() -> dict:
             percent = None
         power = None
         try:
-            power = round(int(read("power_now")) / 1_000_000, 2) if read("power_now") else None
+            if read("power_now"):
+                power = round(int(read("power_now")) / 1_000_000, 2)
+            elif read("current_now") and read("voltage_now"):
+                # No power_now on this battery: microamps times microvolts.
+                power = round(int(read("current_now")) * int(read("voltage_now")) / 1e12, 2)
         except ValueError:
             power = None
         return {"present": True, "percent": percent, "status": read("status").lower() or "unknown", "power": power}
