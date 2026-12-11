@@ -79,11 +79,11 @@ Panel {
   ]
 
   readonly property var controlGroups: [
-    { title: "WINDOWS", ids: ["switcher", "dock", "window-layout"] },
+    { title: "WINDOWS", ids: ["switcher", "dock", "window-layout", "apps"] },
     { title: "FILES", ids: ["shelf", "clipboard"] },
-    { title: "TOOLS", ids: ["quick-toggles", "command-bar"] }
+    { title: "TOOLS", ids: ["quick-toggles", "command-bar", "snippets", "cleanup", "ports", "input"] }
   ]
-  readonly property var utilityIds: ["clipboard", "shelf", "command-bar", "pods", "fan", "gpu-boot", "settings"]
+  readonly property var utilityIds: ["clipboard", "shelf", "command-bar", "pods", "fan", "gpu-boot", "snippets", "cleanup", "ports", "apps", "input", "settings"]
 
   function moduleState(id) { return (root.stateData && root.stateData.modules && root.stateData.modules[id]) || ({}) }
   function moduleEnabled(id) { var m = root.moduleState(id); return m.installed !== false && m.enabled !== false }
@@ -100,6 +100,7 @@ Panel {
       "switcher": "󰓅", "dock": "󰍹", "window-layout": "󰖲", "shelf": "󰉉",
       "quick-toggles": "󰒓", "clipboard": "󰅇", "command-bar": "󰆍",
       "pods": "󰏖", "fan": "󰈐", "gpu-boot": "󰢮", "settings": "󰒓",
+      "snippets": "󰅇", "cleanup": "󰃢", "ports": "󰈀", "apps": "󰅖", "input": "󰍽",
       "monitor": "󰓅", "processes": "󰆍", "audio": "󰕾", "display": "󰍹"
     }
     return map[id] || "󰒓"
@@ -112,6 +113,19 @@ Panel {
     return (i === 0 ? Math.round(n) : n.toFixed(n >= 10 ? 1 : 2)) + " " + units[i]
   }
   function pct(value) { return value === null || value === undefined ? "—" : Math.round(Number(value)) + "%" }
+  function batteryPresent() {
+    return !!(root.metrics && root.metrics.battery && root.metrics.battery.present === true)
+  }
+  function batteryPower() {
+    var b = (root.metrics && root.metrics.battery) || ({})
+    if (b.power === null || b.power === undefined) return String(b.status || "—")
+    return Number(b.power).toFixed(1) + " W"
+  }
+  function gpuPercent() {
+    var gpu = (root.metrics && root.metrics.gpu) || ({})
+    if (gpu.usage === null || gpu.usage === undefined) return null
+    return Number(gpu.usage)
+  }
   function uptimeText(seconds) {
     var s = Number(seconds) || 0
     var d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60)
@@ -198,6 +212,10 @@ Panel {
     rows.push({ kind: "header", title: "Traffic" })
     rows.push({ glyph: "󰇚", title: "Received", value: root.fmtBytes(n.rx), kind: "value" })
     rows.push({ glyph: "󰕒", title: "Sent", value: root.fmtBytes(n.tx), kind: "value" })
+    rows.push({ kind: "header", title: "Speed test" })
+    rows.push({ glyph: "󰓅", title: "Run speed test", caption: "10 MB download", kind: "action", act: "speedtest" })
+    if (m.speedtest && m.speedtest.mbps)
+      rows.push({ glyph: "󰓅", title: "Last: " + Number(m.speedtest.mbps).toFixed(1) + " Mbps", caption: "Measured download speed", kind: "value" })
     rows.push({ kind: "header", title: "DNS · Encrypted (DoT)" })
     // Keep the result next to the control that produced it, not at the list
     // bottom where it needs a scroll to be seen.
@@ -343,12 +361,12 @@ Panel {
     return rows
   }
 
-  function audioRows() {
-    var items = Array.isArray(root.moduleData) ? root.moduleData : []
-    if (items.length === 0) return [{ glyph: "󰕾", title: "No audio streams", kind: "value" }]
+  // Streams are the per-app sliders; the old audio payload was their array.
+  function streamRows(items) {
     var rows = []
-    for (var i = 0; i < items.length; i++) {
-      var s = items[i]
+    var list = Array.isArray(items) ? items : []
+    for (var i = 0; i < list.length; i++) {
+      var s = list[i]
       rows.push({
         glyph: "󰕾", title: String(s.name || "Audio stream"),
         caption: s.muted ? "Muted" : (s.sink ? "Default output" : "Output stream"),
@@ -358,6 +376,53 @@ Panel {
       })
     }
     return rows
+  }
+
+  function audioRows() {
+    var m = root.moduleData || ({})
+    if (Array.isArray(m)) return streamRows(m)
+    if (typeof m !== "object" || (!m.outputs && !m.inputs && !m.streams))
+      return [{ glyph: "󰕾", title: "No audio streams", kind: "value" }]
+    var rows = []
+    var outputs = Array.isArray(m.outputs) ? m.outputs : []
+    if (outputs.length > 0) {
+      rows.push({ kind: "header", title: "Output" })
+      for (var o = 0; o < outputs.length; o++) {
+        var out = outputs[o]
+        rows.push({
+          glyph: "󰓃", title: String(out.name || "Output"),
+          caption: out.default === true ? "Default output" : "Switch to this output",
+          value: Math.round(Number(out.volume || 0)) + "%",
+          kind: "select", checked: out.default === true,
+          act: "output-default", arg: String(out.index)
+        })
+      }
+    }
+    var inputs = Array.isArray(m.inputs) ? m.inputs : []
+    if (inputs.length > 0) {
+      rows.push({ kind: "header", title: "Input" })
+      rows.push({
+        glyph: "󰍬", title: "Microphone mute", caption: "Toggle every input mute",
+        kind: "toggle", checked: m.muted === true, act: "mic-mute"
+      })
+      for (var n = 0; n < inputs.length; n++) {
+        var inp = inputs[n]
+        var isDefault = inp.default === true || inp.index === m.defaultInput
+        rows.push({
+          glyph: "󰍮", title: String(inp.name || "Input"),
+          caption: isDefault ? "Default input" : "Use this input",
+          value: Math.round(Number(inp.volume || 0)) + "%",
+          kind: "select", checked: isDefault,
+          act: "mic-default", arg: String(inp.index)
+        })
+      }
+    }
+    var streams = streamRows(m.streams)
+    if (streams.length > 0) {
+      rows.push({ kind: "header", title: "Apps" })
+      rows = rows.concat(streams)
+    }
+    return rows.length > 0 ? rows : [{ glyph: "󰕾", title: "No audio streams", kind: "value" }]
   }
 
   function displayRows() {
@@ -447,20 +512,37 @@ Panel {
           kind: "switch", checked: root.moduleEnabled(item.id), module: item.id
         })
       }
+      rows.push({ kind: "header", title: "Data" })
+      rows.push({ glyph: "󰁁", title: "Export settings", caption: "Writes settings-export.json", kind: "action", act: "settings-export", chevron: true })
       return rows
     }
     if (root.activeModule === "clipboard") {
       var hist = Array.isArray(m.history) ? m.history : []
-      if (hist.length === 0) return [{ glyph: "󰅇", title: "Clipboard is empty", kind: "value" }]
+      var pins = Array.isArray(m.pins) ? m.pins : []
+      if (pins.length > 0) {
+        rows.push({ kind: "header", title: "Pinned" })
+        for (var pn = 0; pn < Math.min(pins.length, 4); pn++)
+          rows.push({ glyph: "󰐃", title: String(pins[pn]).replace(/\s+/g, " ").slice(0, 46), caption: "Pinned entry", kind: "button", actionText: "Copy", act: "copy-pin", arg: String(pn) })
+      }
+      rows.push({ kind: "header", title: "History" })
+      if (hist.length === 0) rows.push({ glyph: "󰅇", title: "Clipboard is empty", kind: "value" })
       for (var h = 0; h < Math.min(hist.length, 8); h++)
         rows.push({ glyph: "󰅇", title: String(hist[h]).replace(/\s+/g, " ").slice(0, 46), caption: "Clipboard entry", kind: "button", actionText: "Copy", act: "copy", arg: String(h) })
+      rows.push({ glyph: "󰐃", title: "Pin latest", caption: "Keep the newest entry", kind: "action", act: "clipboard-pin", arg: "0" })
+      rows.push({ glyph: "󰆴", title: "Clear history", caption: "Keeps pinned entries", kind: "button", actionText: "Clear", act: "clipboard-clear" })
+      rows.push({ glyph: "󰌷", title: "Clean links", caption: "Strip tracking parameters from the clipboard", kind: "action", act: "clean-url" })
       return rows
     }
     if (root.activeModule === "shelf") {
       var items = Array.isArray(m.items) ? m.items : []
-      if (items.length === 0) return [{ glyph: "󰉉", title: "Shelf is empty", kind: "value" }]
+      rows.push({ kind: "header", title: "Shelf" })
+      if (items.length === 0) rows.push({ glyph: "󰉉", title: "Shelf is empty", kind: "value" })
       for (var s = 0; s < Math.min(items.length, 8); s++)
         rows.push({ glyph: "󰉉", title: String(items[s]).replace(/\s+/g, " ").slice(0, 46), caption: "Shelf item", kind: "button", actionText: "Remove", act: "shelf-remove", arg: String(s) })
+      if (items.length > 0) {
+        rows.push({ glyph: "󰊌", title: "Open first", caption: "Open the newest item", kind: "action", act: "shelf-open", arg: "0" })
+        rows.push({ glyph: "󰆴", title: "Clear shelf", caption: "Remove every item", kind: "button", actionText: "Clear", act: "shelf-clear" })
+      }
       return rows
     }
     if (root.activeModule === "command-bar") {
@@ -477,6 +559,102 @@ Panel {
       var modes = ["firmware", "quiet", "balanced", "max", "auto"]
       for (var f = 0; f < modes.length; f++)
         rows.push({ glyph: "󰈐", title: modes[f].charAt(0).toUpperCase() + modes[f].slice(1), caption: "Cooling mode", kind: "action", act: "fan", arg: modes[f] })
+      return rows
+    }
+    if (root.activeModule === "quick-toggles") {
+      var toggles = Array.isArray(m.toggles) ? m.toggles : []
+      rows.push({ kind: "header", title: "Quick toggles" })
+      if (toggles.length === 0) rows.push({ glyph: "󰒓", title: "No toggles", kind: "value" })
+      for (var t = 0; t < toggles.length; t++) {
+        var toggle = toggles[t]
+        rows.push({
+          glyph: "󰒓", title: String(toggle.label || toggle.id),
+          caption: String(toggle.value || ""), value: String(toggle.value || ""),
+          kind: "action", act: "quick-toggle", arg: String(toggle.id)
+        })
+      }
+      return rows
+    }
+    if (root.activeModule === "snippets") {
+      var snippets = Array.isArray(m.items) ? m.items : []
+      rows.push({ kind: "header", title: "Snippets" })
+      if (snippets.length === 0) return [{ glyph: "󰅇", title: "No snippets yet", kind: "value" }]
+      for (var sn = 0; sn < Math.min(snippets.length, 8); sn++) {
+        var snippet = snippets[sn]
+        rows.push({
+          glyph: "󰅇", title: String(snippet.label || "Snippet"),
+          caption: String(snippet.text || "").replace(/\s+/g, " ").slice(0, 46),
+          kind: "button", actionText: "Copy", act: "snippet-copy", arg: String(sn)
+        })
+      }
+      return rows
+    }
+    if (root.activeModule === "cleanup") {
+      var targets = Array.isArray(m.targets) ? m.targets : []
+      rows.push({ glyph: "󰃢", title: "Cache folders", caption: "Space this cleaner can take back", value: String(m.totalText || "—"), kind: "value" })
+      rows.push({ glyph: "󰅚", title: "Clear deletes the files in a folder", caption: "Caches rebuild themselves; no document is touched", kind: "value" })
+      for (var c = 0; c < targets.length; c++) {
+        var target = targets[c]
+        rows.push({
+          glyph: "󰃢", title: String(target.label || target.id),
+          caption: String(target.path || ""), value: String(target.sizeText || "—"),
+          kind: "button", actionText: "Clear", act: "clean", arg: String(target.id)
+        })
+      }
+      return rows
+    }
+    if (root.activeModule === "ports") {
+      var ports = Array.isArray(m.items) ? m.items : []
+      rows.push({ kind: "header", title: "Listening" })
+      if (ports.length === 0) return [{ glyph: "󰈀", title: "No listening ports", kind: "value" }]
+      for (var pt = 0; pt < Math.min(ports.length, 10); pt++) {
+        var port = ports[pt]
+        var portRow = {
+          glyph: "󰈀", title: ":" + port.port + "/" + port.proto,
+          caption: port.process ? String(port.process) : "unknown",
+          value: String(port.address || ""), kind: "value"
+        }
+        if (Number(port.pid) > 0) {
+          portRow.kind = "button"
+          portRow.actionText = "Stop"
+          portRow.act = "port-kill"
+          portRow.arg = String(port.pid)
+        }
+        rows.push(portRow)
+      }
+      return rows
+    }
+    if (root.activeModule === "apps") {
+      var apps = Array.isArray(m.items) ? m.items : []
+      rows.push({ kind: "header", title: "Open apps" })
+      if (apps.length === 0) return [{ glyph: "󰅖", title: "No open apps", kind: "value" }]
+      for (var ap = 0; ap < Math.min(apps.length, 10); ap++) {
+        var app = apps[ap]
+        rows.push({
+          glyph: "󰅖", title: String(app.class || "app"),
+          caption: Number(app.count || 0) + (Number(app.count || 0) === 1 ? " window" : " windows"),
+          kind: "button", actionText: "Quit", act: "quit-app", arg: String(app.class)
+        })
+      }
+      rows.push({ kind: "header", title: "All" })
+      rows.push({ glyph: "󰅖", title: "Quit all", caption: "Close every open app", kind: "button", actionText: "Quit all", act: "quit-all-apps" })
+      return rows
+    }
+    if (root.activeModule === "input") {
+      rows.push({ kind: "header", title: "Pointer" })
+      if (m.available === false) rows.push({ glyph: "󰍽", title: "Unavailable", caption: "Hyprland did not answer", kind: "value" })
+      rows.push({ glyph: "󰍽", title: "Pointer acceleration", caption: "Off gives 1:1 mouse movement", kind: "toggle", checked: m.accel === true, act: "input-toggle", arg: "accel" })
+      rows.push({ glyph: "󰍽", title: "Natural scroll", caption: "Scroll direction", kind: "toggle", checked: m.natural === true, act: "input-toggle", arg: "natural" })
+      return rows
+    }
+    if (root.activeModule === "window-layout") {
+      rows.push({ kind: "header", title: "Layouts" })
+      rows.push({ glyph: "󰆓", title: "Save current layout", caption: "Remember where the open windows sit", kind: "action", act: "layout-save" })
+      rows.push({
+        glyph: "󰑮", title: "Restore saved layout",
+        caption: m.saved && m.saved.at ? "Saved " + Number((m.saved.windows || []).length) + " windows" : "Nothing saved yet",
+        kind: "action", act: "layout-restore"
+      })
       return rows
     }
     if (root.activeModule === "pods") {
@@ -1294,6 +1472,33 @@ Panel {
               detail: root.metrics.disk
                 ? root.fmtBytes(root.metrics.disk.used) + " / " + root.fmtBytes(root.metrics.disk.total)
                 : "—"
+            }
+            UsageRow {
+              visible: root.gpuPercent() !== null
+              glyph: "󰢮"
+              title: "GPU"
+              percent: root.gpuPercent() === null ? 0 : root.gpuPercent()
+              detail: root.gpuPercent() === null ? "—" : Math.round(root.gpuPercent()) + "% busy"
+            }
+
+            Rectangle { visible: root.batteryPresent(); width: parent.width; height: 1; color: root.cardBorder }
+
+            Row {
+              visible: root.batteryPresent()
+              width: parent.width
+              spacing: Style.space(6)
+              StatTile {
+                width: (parent.width - Style.space(6)) / 2
+                label: "Battery"
+                glyph: "󰁹"
+                value: root.pct(root.metrics.battery ? root.metrics.battery.percent : null)
+              }
+              StatTile {
+                width: (parent.width - Style.space(6)) / 2
+                label: "Power"
+                glyph: "󰚥"
+                value: root.batteryPower()
+              }
             }
 
             Rectangle { width: parent.width; height: 1; color: root.cardBorder }

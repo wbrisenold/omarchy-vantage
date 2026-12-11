@@ -8,13 +8,13 @@ A control centre in the Omarchy bar, providing system stats, network, audio, pro
 - **Documentation:** See `docs/` folder
 
 ## What it does
-- **System** — CPU, memory and disk summary, load graphs, uptime and temperature
-- **Network** — connection state, traffic, Wi-Fi, DNS presets and public IP check
+- **System** — CPU, GPU, memory, disk and battery summary, load graphs, uptime and temperature
+- **Network** — connection state, traffic, Wi-Fi, DNS presets, speed test and public IP check
 - **Processes** — search, sort and kill by PID
-- **Audio** — sink and per-app volume, mute, device choice
+- **Audio** — output and input choice, microphone mute, sink and per-app volume
 - **Display** — brightness, layout and monitor actions
-- **Controls** — window switcher, layout, Dock, shelf, clipboard, quick toggles and command bar
-- **Utilities** — clipboard history, file shelf, containers, fan modes, GPU boot profiles and settings
+- **Controls** — window switcher, layout save and restore, Dock, shelf, clipboard, quick toggles and command bar
+- **Utilities** — clipboard pins and link cleaning, snippets, cleaner, ports, quit apps, fan modes, GPU boot profiles, pointer settings and settings export
 - **Bar metric** — optional figure in the bar, such as free disk space
 
 Everything runs locally. Python does the system reads; QML draws the panel.

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 STATE = Path.home() / ".local/state/omarchy/vantage/state.json"
 TMP = STATE.with_suffix(".tmp")
@@ -34,6 +36,11 @@ MODULES = [
     {"id": "settings", "name": "Settings", "category": "Tools", "description": "Preferences, alerts and feature lifecycle"},
     {"id": "quick-toggles", "name": "Quick toggles", "category": "Tools", "description": "Appearance, idle, trash and lock actions"},
     {"id": "gpu-boot", "name": "GPU boot profiles", "category": "Tools", "description": "Intel-only and AMD-enabled boot profiles"},
+    {"id": "snippets", "name": "Text snippets", "category": "Tools", "description": "Saved text with one-click copy"},
+    {"id": "cleanup", "name": "Cleaner", "category": "Tools", "description": "Find and clear cache folders"},
+    {"id": "ports", "name": "Port manager", "category": "Tools", "description": "Listening ports and the processes that hold them"},
+    {"id": "apps", "name": "Quit apps", "category": "Windows", "description": "Open apps, quit one or all"},
+    {"id": "input", "name": "Mouse and keyboard", "category": "Hardware", "description": "Pointer acceleration and natural scroll"},
 ]
 
 
@@ -49,6 +56,10 @@ def defaults() -> dict:
         "warningMessages": {},
         "shelf": [],
         "clipboard": [],
+        "clipboardPins": [],
+        "snippets": [],
+        "speedtest": {},
+        "layout": {},
         "quickToggles": {"idle": "unknown", "nightlight": "unknown"},
     }
 
@@ -112,6 +123,38 @@ def temperatures() -> dict:
     return {"current": round(max(values), 1) if values else None, "all": [round(v, 1) for v in values[:32]]}
 
 
+def battery_state() -> dict:
+    """Battery charge, state and draw. A desktop has none, and the panel hides it."""
+    for node in sorted(Path("/sys/class/power_supply").glob("BAT*")):
+        def read(name: str) -> str:
+            try:
+                return Path(node, name).read_text().strip()
+            except OSError:
+                return ""
+        percent = None
+        try:
+            percent = int(read("capacity")) if read("capacity") else None
+        except ValueError:
+            percent = None
+        power = None
+        try:
+            power = round(int(read("power_now")) / 1_000_000, 2) if read("power_now") else None
+        except ValueError:
+            power = None
+        return {"present": True, "percent": percent, "status": read("status").lower() or "unknown", "power": power}
+    return {"present": False, "percent": None, "status": "absent", "power": None}
+
+
+def gpu_usage() -> int | None:
+    """Busy percentage from the first DRM card that reports one (amdgpu)."""
+    for busy in sorted(Path("/sys/class/drm").glob("card*/device/gpu_busy_percent")):
+        try:
+            return int(busy.read_text().strip())
+        except (OSError, ValueError):
+            continue
+    return None
+
+
 def metrics() -> dict:
     mem = {}
     try:
@@ -170,7 +213,8 @@ def metrics() -> dict:
         "disk": {"used": disk.used, "total": disk.total, "free": disk.free, "percent": disk_percent},
         "network": net,
         "temperature": temperature,
-        "gpu": {"profile": "amd" if "session_restore=amd" in Path("/proc/cmdline").read_text() else "intel"},
+        "gpu": {"profile": "amd" if "session_restore=amd" in Path("/proc/cmdline").read_text() else "intel", "usage": gpu_usage()},
+        "battery": battery_state(),
         "alerts": alerts,
     }
 
@@ -237,6 +281,7 @@ def processes() -> list:
 
 def audio() -> dict:
     return {"sinks": command_json(["pactl", "-f", "json", "list", "sinks"]),
+            "sources": command_json(["pactl", "-f", "json", "list", "sources"]),
             "streams": command_json(["pactl", "-f", "json", "list", "sink-inputs"])}
 
 
@@ -256,26 +301,44 @@ def volume_percent(volume: object) -> int:
     return round(sum(levels) / len(levels)) if levels else 0
 
 
-def audio_rows() -> list:
-    rows = []
+def pactl_name(*args: str) -> str:
+    try:
+        return subprocess.check_output(["pactl", *args], text=True,
+                                       stderr=subprocess.DEVNULL, timeout=2).strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def audio_entry(device: dict, default: bool) -> dict:
+    props = device.get("properties", {}) if isinstance(device.get("properties"), dict) else {}
+    name = props.get("device.description") or device.get("description") or device.get("name") or "Device"
+    return {"index": device.get("index"), "name": str(name)[:80],
+            "volume": volume_percent(device.get("volume")),
+            "muted": bool(device.get("mute", False)), "default": default}
+
+
+def audio_data() -> dict:
+    """Outputs, inputs, app streams and the default source, for the mixer."""
     payload = audio()
+    sinks = [d for d in payload.get("sinks", []) if isinstance(d, dict)]
+    sources = [d for d in payload.get("sources", []) if isinstance(d, dict)]
+    default_sink = pactl_name("get-default-sink")
+    default_source = pactl_name("get-default-source")
+    outputs = [audio_entry(d, bool(default_sink) and d.get("name") == default_sink) for d in sinks]
+    inputs = [audio_entry(d, bool(default_source) and d.get("name") == default_source) for d in sources]
+    streams = []
     for stream in payload.get("streams", []):
         if not isinstance(stream, dict):
             continue
         props = stream.get("properties", {}) if isinstance(stream.get("properties"), dict) else {}
         name = props.get("application.name") or props.get("media.name") or "Audio stream"
-        rows.append({"index": stream.get("index"), "name": str(name)[:80], "volume": volume_percent(stream.get("volume")), "muted": bool(stream.get("mute", False))})
-    if not rows:
-        # No app streams playing: the default output is still worth a slider,
-        # which is what the upstream mixer shows at rest.
-        for sink in payload.get("sinks", []):
-            if not isinstance(sink, dict):
-                continue
-            props = sink.get("properties", {}) if isinstance(sink.get("properties"), dict) else {}
-            name = props.get("device.description") or sink.get("description") or sink.get("name") or "Output"
-            rows.append({"index": sink.get("index"), "name": str(name)[:80], "volume": volume_percent(sink.get("volume")), "muted": bool(sink.get("mute", False)), "sink": True})
-            break
-    return rows
+        streams.append({"index": stream.get("index"), "name": str(name)[:80],
+                        "volume": volume_percent(stream.get("volume")),
+                        "muted": bool(stream.get("mute", False))})
+    default_index = next((item["index"] for item in inputs if item["default"]), None)
+    muted = "yes" in pactl_name("get-source-mute", "@DEFAULT_SOURCE@").lower()
+    return {"outputs": outputs, "inputs": inputs, "streams": streams,
+            "defaultInput": default_index, "muted": muted}
 
 
 def backlight() -> dict:
@@ -383,7 +446,7 @@ def clipboard(state: dict) -> dict:
         history.insert(0, current)
         del history[30:]
         write_state(state)
-    return {"current": current, "history": history}
+    return {"current": current, "history": history, "pins": state.get("clipboardPins", [])}
 
 
 PLUGIN_DIR = Path(__file__).resolve().parent
@@ -484,11 +547,12 @@ def wifi_networks() -> list[dict]:
     return networks[:10]
 
 
-def network_data() -> dict:
+def network_data(state: dict) -> dict:
     presets = dns_presets()
     identity = connection_identity()
     wifi = wifi_status()
     return {
+        "speedtest": state.get("speedtest", {}),
         "traffic": metrics().get("network", {}),
         "wifi": wifi,
         "wifiError": "" if wifi else "Wi-Fi controls unavailable",
@@ -501,6 +565,143 @@ def network_data() -> dict:
     }
 
 
+# Cache folders only: every path holds files the system rebuilds, so clearing
+# one cannot lose a document. Trash and app state stay out of reach.
+CLEANUP_TARGETS = [
+    ("thumbnails", "Thumbnails", lambda: Path.home() / ".cache/thumbnails"),
+    ("shaders", "Shader cache", lambda: Path.home() / ".cache/mesa_shader_cache"),
+    ("fonts", "Font cache", lambda: Path.home() / ".cache/fontconfig"),
+    ("pip", "Python cache", lambda: Path.home() / ".cache/pip"),
+]
+
+TRACKING_PARAMS = {"fbclid", "gclid", "igshid", "mc_eid", "ref", "ref_src", "si", "spm"}
+
+
+def human_size(value: int) -> str:
+    size = float(max(0, int(value)))
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024:
+            return f"{int(size)} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} TB"
+
+
+def file_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def dir_size(path: Path) -> int:
+    try:
+        raw = subprocess.check_output(["du", "-sk", str(path)], text=True,
+                                      stderr=subprocess.DEVNULL, timeout=4)
+        return int(raw.split()[0]) * 1024
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return file_size(path)
+
+
+def cleanup_targets() -> list[dict]:
+    rows = []
+    total = 0
+    for target_id, label, resolve in CLEANUP_TARGETS:
+        path = resolve()
+        if not path.is_dir():
+            continue
+        size = dir_size(path)
+        total += size
+        rows.append({"id": target_id, "label": label, "path": str(path),
+                     "size": size, "sizeText": human_size(size)})
+    return rows
+
+
+def clear_directory(path: Path) -> int:
+    """Delete the contents of one cache folder, never the folder itself."""
+    freed = 0
+    try:
+        children = list(path.iterdir())
+    except OSError:
+        return 0
+    for child in children:
+        size = dir_size(child) if child.is_dir() and not child.is_symlink() else file_size(child)
+        try:
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+            freed += size
+        except OSError:
+            continue
+    return freed
+
+
+def ports_data() -> list[dict]:
+    try:
+        raw = subprocess.check_output(["ss", "-tulpnH"], text=True,
+                                      stderr=subprocess.DEVNULL, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    rows = []
+    for line in raw.splitlines():
+        fields = line.split()
+        if len(fields) < 5:
+            continue
+        proto, local = fields[0], fields[4]
+        _address, _, port = local.rpartition(":")
+        try:
+            number = int(port)
+        except ValueError:
+            continue
+        process, pid = "", 0
+        procinfo = next((field for field in fields[5:] if field.startswith("users:")), "")
+        if procinfo:
+            quoted = procinfo.split('"')
+            if len(quoted) > 1:
+                process = quoted[1]
+            match = re.search(r"pid=(\d+)", procinfo)
+            if match:
+                pid = int(match.group(1))
+        rows.append({"port": number, "proto": proto, "process": process,
+                     "pid": pid, "address": local.rpartition(":")[0].strip("[]")})
+    rows.sort(key=lambda row: (row["port"], row["proto"]))
+    return rows
+
+
+def apps_data() -> dict:
+    grouped: dict[str, list[str]] = {}
+    for window in windows():
+        if not isinstance(window, dict):
+            continue
+        label = str(window.get("class") or window.get("title") or "app")
+        grouped.setdefault(label, []).append(str(window.get("address", "")))
+    items = [{"class": name, "count": len(addresses), "addresses": addresses}
+             for name, addresses in grouped.items()]
+    items.sort(key=lambda item: (-item["count"], item["class"].lower()))
+    return {"items": items}
+
+
+def input_state() -> dict:
+    if not shutil.which("hyprctl"):
+        return {"accel": True, "natural": False, "available": False}
+
+    def value(payload: object) -> str:
+        return str(payload.get("str", "")) if isinstance(payload, dict) else ""
+
+    profile = command_json(["hyprctl", "-j", "getoption", "input:accel_profile"])
+    natural = command_json(["hyprctl", "-j", "getoption", "input:natural_scroll"])
+    return {"accel": value(profile) != "flat", "natural": value(natural) == "true", "available": True}
+
+
+def strip_tracking(url: str) -> str:
+    parts = urlsplit(url)
+    if not parts.query:
+        return url
+    kept = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True)
+            if not key.startswith("utm_") and key not in TRACKING_PARAMS]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(kept), parts.fragment))
+
+
 def module_data(module: str, state: dict) -> object:
     if module == "monitor":
         return metrics()
@@ -511,7 +712,8 @@ def module_data(module: str, state: dict) -> object:
     if module == "switcher":
         return {"windows": window_previews()}
     if module == "window-layout":
-        return {"layouts": ["left", "right", "up", "down", "maximize"], "windows": windows()}
+        return {"layouts": ["left", "right", "up", "down", "maximize"], "windows": windows(),
+                "saved": state.get("layout", {})}
     if module == "dock":
         return {"status": "Hyprland dock integration", "windows": windows()}
     if module == "command-bar":
@@ -526,13 +728,27 @@ def module_data(module: str, state: dict) -> object:
     if module == "fan":
         return fan_status()
     if module == "audio":
-        return audio_rows()
+        return audio_data()
     if module == "clipboard":
         return clipboard(state)
     if module == "shelf":
         return {"items": state.get("shelf", [])}
     if module == "network":
-        return network_data()
+        return network_data(state)
+    if module == "snippets":
+        items = [item if isinstance(item, dict) else {"label": str(item)[:40], "text": str(item)}
+                 for item in state.get("snippets", [])]
+        return {"items": items, "max": 20}
+    if module == "cleanup":
+        targets = cleanup_targets()
+        return {"targets": targets,
+                "totalText": human_size(sum(target["size"] for target in targets))}
+    if module == "ports":
+        return {"items": ports_data()}
+    if module == "apps":
+        return apps_data()
+    if module == "input":
+        return input_state()
     if module == "quick-toggles":
         return {"toggles": [
             {"id": "idle", "label": "Keep awake", "value": state.get("quickToggles", {}).get("idle", "unknown")},
@@ -628,6 +844,17 @@ def perform_action(name: str, args: list[str], state: dict) -> dict:
         history = state.get("clipboard", [])
         if 0 <= int(args[0]) < len(history):
             subprocess.run(["wl-copy"], input=history[int(args[0])], text=True, check=False, timeout=2)
+    elif name == "copy-pin" and args:
+        pins = state.get("clipboardPins", [])
+        try:
+            index = int(args[0])
+        except ValueError:
+            index = -1
+        if 0 <= index < len(pins):
+            subprocess.run(["wl-copy"], input=str(pins[index]), text=True, check=False,
+                           timeout=2, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return {"ok": True}
+        return {"ok": False, "error": "no such pin"}
     elif name == "pod" and len(args) >= 2:
         subprocess.run(["podman", args[1], args[0]], check=False, timeout=8)
     elif name == "fan" and args and FAN_BACKEND:
@@ -683,6 +910,193 @@ def perform_action(name: str, args: list[str], state: dict) -> dict:
             write_state(state)
         elif args[0] == "lock":
             subprocess.run(["loginctl", "lock-session"], check=False, timeout=5)
+        elif args[0] == "trash":
+            subprocess.run(["gio", "trash", "--empty"], check=False, timeout=15)
+    elif name == "mic-mute":
+        subprocess.run(["pactl", "set-source-mute", "@DEFAULT_SOURCE@", "toggle"], check=False, timeout=3)
+        muted = "yes" in pactl_name("get-source-mute", "@DEFAULT_SOURCE@").lower()
+        return {"ok": True, "muted": muted}
+    elif name == "mic-default" and args:
+        try:
+            subprocess.run(["pactl", "set-default-source", str(int(args[0]))], check=False, timeout=3)
+        except ValueError:
+            return {"ok": False, "error": "bad index"}
+        return {"ok": True}
+    elif name == "output-default" and args:
+        try:
+            subprocess.run(["pactl", "set-default-sink", str(int(args[0]))], check=False, timeout=3)
+        except ValueError:
+            return {"ok": False, "error": "bad index"}
+        return {"ok": True}
+    elif name == "volume-source" and len(args) >= 2:
+        try:
+            index = str(int(args[0]))
+            percent = max(0, min(150, int(args[1])))
+        except ValueError:
+            return {"ok": False, "error": "bad value"}
+        subprocess.run(["pactl", "set-source-volume", index, f"{percent}%"], check=False, timeout=3)
+        return {"ok": True}
+    elif name == "speedtest":
+        started = time.time()
+        try:
+            raw = subprocess.check_output([
+                "curl", "-fsS", "-o", "/dev/null", "-w", "%{speed_download}", "--max-time", "30",
+                "https://speed.cloudflare.com/__down?bytes=10000000",
+            ], text=True, stderr=subprocess.DEVNULL, timeout=40)
+            mbps = round(float(raw.strip()) * 8 / 1_000_000, 1)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return {"ok": False, "error": "speed test failed"}
+        state["speedtest"] = {"mbps": mbps, "at": int(time.time())}
+        write_state(state)
+        return {"ok": True, "mbps": mbps, "seconds": round(time.time() - started, 1)}
+    elif name == "snippet-copy" and args:
+        try:
+            item = state.get("snippets", [])[int(args[0])]
+        except (ValueError, IndexError):
+            return {"ok": False, "error": "no such snippet"}
+        text = item.get("text", "") if isinstance(item, dict) else str(item)
+        # wl-copy stays alive as the clipboard owner: detach its pipes so the
+        # panel's action process can end and the list can refresh.
+        subprocess.run(["wl-copy"], input=str(text), text=True, check=False, timeout=3,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return {"ok": True}
+    elif name == "snippet-remove" and args:
+        try:
+            state.get("snippets", []).pop(int(args[0]))
+        except (ValueError, IndexError):
+            return {"ok": False, "error": "no such snippet"}
+        write_state(state)
+        return {"ok": True, "items": state.get("snippets", [])}
+    elif name == "snippet-add" and len(args) >= 2:
+        items = state.setdefault("snippets", [])
+        items.append({"label": args[0][:60], "text": " ".join(args[1:])[:4000]})
+        del items[:-20]
+        write_state(state)
+        return {"ok": True, "items": items}
+    elif name == "clean" and args:
+        target = next((row for row in cleanup_targets() if row["id"] == args[0]), None)
+        if not target:
+            return {"ok": False, "error": "unknown target"}
+        freed = clear_directory(Path(target["path"]))
+        return {"ok": True, "freed": freed, "freedText": human_size(freed)}
+    elif name == "port-kill" and args:
+        try:
+            os.kill(int(args[0]), 15)
+        except (ValueError, OSError):
+            return {"ok": False, "error": "cannot stop that process"}
+        return {"ok": True}
+    elif name == "quit-app" and args:
+        closed = 0
+        for window in windows():
+            if isinstance(window, dict) and str(window.get("class", "")) == args[0]:
+                subprocess.run(["hyprctl", "dispatch", "closewindow",
+                                f"address:{window.get('address', '')}"], check=False, timeout=2)
+                closed += 1
+        return {"ok": closed > 0, "closed": closed}
+    elif name == "quit-all-apps":
+        closed = 0
+        for window in windows():
+            if isinstance(window, dict) and window.get("address"):
+                subprocess.run(["hyprctl", "dispatch", "closewindow",
+                                f"address:{window.get('address')}"], check=False, timeout=2)
+                closed += 1
+        return {"ok": True, "closed": closed}
+    elif name == "input-toggle" and args:
+        if not shutil.which("hyprctl"):
+            return {"ok": False, "error": "hyprctl not found"}
+        current = input_state()
+        if args[0] == "accel":
+            value = "adaptive" if current["accel"] else "flat"
+            subprocess.run(["hyprctl", "keyword", "input:accel_profile", value], check=False, timeout=2)
+            return {"ok": True, "value": value != "flat", "accel": value != "flat"}
+        if args[0] == "natural":
+            value = "false" if current["natural"] else "true"
+            subprocess.run(["hyprctl", "keyword", "input:natural_scroll", value], check=False, timeout=2)
+            return {"ok": True, "value": value == "true", "natural": value == "true"}
+        return {"ok": False, "error": "unknown setting"}
+    elif name == "settings-export":
+        payload = {key: state.get(key) for key in
+                   ("thresholds", "alerts", "warningMessages", "modules", "snippets", "clipboardPins")}
+        path = STATE.parent / "settings-export.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        return {"ok": True, "path": str(path)}
+    elif name == "layout-save":
+        saved = []
+        for window in windows():
+            if not isinstance(window, dict) or window.get("hidden"):
+                continue
+            at = window.get("at") or []
+            size = window.get("size") or []
+            if len(at) < 2 or len(size) < 2:
+                continue
+            saved.append({"class": str(window.get("class", "")),
+                          "address": str(window.get("address", "")),
+                          "x": int(at[0]), "y": int(at[1]),
+                          "w": int(size[0]), "h": int(size[1])})
+        state["layout"] = {"at": int(time.time()), "windows": saved}
+        write_state(state)
+        return {"ok": True, "count": len(saved)}
+    elif name == "layout-restore":
+        saved = (state.get("layout") or {}).get("windows", [])
+        live = {str(window.get("address", "")): window for window in windows() if isinstance(window, dict)}
+        restored = 0
+        for item in saved:
+            if not isinstance(item, dict):
+                continue
+            address = str(item.get("address", ""))
+            if address not in live:
+                address = next((key for key, window in live.items()
+                                if str(window.get("class", "")) == item.get("class")), "")
+            if not address:
+                continue
+            subprocess.run(["hyprctl", "dispatch", "focuswindow", f"address:{address}"], check=False, timeout=2)
+            subprocess.run(["hyprctl", "dispatch", "movewindowpixel", "exact",
+                            f"{item.get('x')} {item.get('y')},address:{address}"], check=False, timeout=2)
+            subprocess.run(["hyprctl", "dispatch", "resizeactive", "exact",
+                            f"{item.get('w')} {item.get('h')}"], check=False, timeout=2)
+            restored += 1
+        return {"ok": restored > 0, "restored": restored}
+    elif name == "clipboard-pin" and args:
+        try:
+            item = state.get("clipboard", [])[int(args[0])]
+        except (ValueError, IndexError):
+            return {"ok": False, "error": "no such entry"}
+        pins = state.setdefault("clipboardPins", [])
+        if item not in pins:
+            pins.insert(0, str(item)[:4000])
+            del pins[20:]
+            write_state(state)
+        return {"ok": True, "pins": pins}
+    elif name == "clipboard-clear":
+        state["clipboard"] = []
+        write_state(state)
+        return {"ok": True}
+    elif name == "clean-url":
+        try:
+            text = subprocess.check_output(["wl-paste", "--no-newline"], text=True,
+                                           stderr=subprocess.DEVNULL, timeout=2).strip()
+        except (OSError, subprocess.SubprocessError):
+            return {"ok": False, "error": "clipboard is empty"}
+        cleaned = strip_tracking(text)
+        if cleaned:
+            subprocess.run(["wl-copy"], input=cleaned, text=True, check=False, timeout=3,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return {"ok": bool(cleaned), "text": cleaned}
+    elif name == "shelf-open" and args:
+        try:
+            item = str(state.get("shelf", [])[int(args[0])]).strip()
+        except (ValueError, IndexError):
+            return {"ok": False, "error": "no such item"}
+        if not item.startswith(("http://", "https://", "/", "file://", "~/")):
+            return {"ok": False, "error": "not a path or link"}
+        target = item if item.startswith(("http://", "https://", "file://")) else os.path.expanduser(item)
+        subprocess.run(["xdg-open", target], check=False, timeout=5)
+        return {"ok": True}
+    elif name == "shelf-clear":
+        state["shelf"] = []
+        write_state(state)
+        return {"ok": True}
 
 
 def main() -> int:
