@@ -615,12 +615,16 @@ Panel {
       if (ports.length === 0) return [{ glyph: "󰈀", title: "No listening ports", kind: "value" }]
       for (var pt = 0; pt < Math.min(ports.length, 10); pt++) {
         var port = ports[pt]
+        // ss hides the owner of another user's socket unless it runs as root.
+        // Say that instead of "unknown", and offer no Stop there.
+        var known = Number(port.pid) > 0
         var portRow = {
           glyph: "󰈀", title: ":" + port.port + "/" + port.proto,
-          caption: port.process ? String(port.process) : "unknown",
+          caption: known ? String(port.process || "process") + " · PID " + port.pid
+                         : "Owner hidden · needs root",
           value: String(port.address || ""), kind: "value"
         }
-        if (Number(port.pid) > 0) {
+        if (known) {
           portRow.kind = "button"
           portRow.actionText = "Stop"
           portRow.act = "port-kill"
