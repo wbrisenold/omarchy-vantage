@@ -2,22 +2,35 @@
 """Local state and telemetry service for the Vantage Omarchy suite."""
 from __future__ import annotations
 
+import fcntl
 import json
+import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import contextmanager
+from copy import deepcopy
+from hashlib import sha256
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 STATE = Path.home() / ".local/state/omarchy/vantage/state.json"
-TMP = STATE.with_suffix(".tmp")
 UPSTREAM_CACHE = STATE.parent / "upstream-check.json"
 UPSTREAM_PIN = Path(__file__).resolve().parent / "upstream.json"
 UPSTREAM_SCRIPT = Path(__file__).resolve().parent / "bin/check-upstream"
 FAN_BACKEND = next(Path.home().glob(".local/share/omarchy/vorssaint-migration-backup-*/ken.fanctl/fanctl.py"), None)
+
+ALERT_RULES = {
+    "cpu": {"label": "CPU usage", "unit": "%", "default": 90, "maximum": 100},
+    "temperature": {"label": "Temperature", "unit": "°C", "default": 85, "maximum": 150},
+    "memory": {"label": "Memory usage", "unit": "%", "default": 90, "maximum": 100},
+    "disk": {"label": "Disk usage", "unit": "%", "default": 90, "maximum": 100},
+}
 
 MODULES = [
     {"id": "monitor", "name": "System monitor", "category": "Monitor", "description": "CPU, GPU, memory, network and disk telemetry"},
@@ -51,8 +64,8 @@ def defaults() -> dict:
         "compact": False,
         "activeCategory": "All",
         "modules": {module["id"]: {"enabled": True, "installed": True, "favorite": module["id"] in {"monitor", "processes", "quick-toggles"}} for module in MODULES},
-        "alerts": {"cpu": True, "temperature": True, "memory": True, "disk": True},
-        "thresholds": {"cpu": 90, "temperature": 85, "memory": 90, "disk": 90},
+        "alerts": dict.fromkeys(ALERT_RULES, True),
+        "thresholds": {kind: rule["default"] for kind, rule in ALERT_RULES.items()},
         "warningMessages": {},
         "shelf": [],
         "clipboard": [],
@@ -64,7 +77,53 @@ def defaults() -> dict:
     }
 
 
+def parse_alert_switch(value: object) -> bool | None:
+    # Older versions of the set command saved strings instead of booleans.
+    text = str(value).strip().lower()
+    if text in {"true", "1", "on", "yes"}:
+        return True
+    if text in {"false", "0", "off", "no"}:
+        return False
+    return None
+
+
+def parse_threshold(value: object) -> int | float | None:
+    try:
+        number = float(str(value))
+    except ValueError:
+        return None
+    if not math.isfinite(number):
+        return None
+    return int(number) if number.is_integer() else number
+
+
+def private_state_directory() -> Path:
+    directory = STATE.parent
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    mode = directory.lstat().st_mode
+    if not stat.S_ISDIR(mode):
+        raise OSError(f"Expected a state directory at {directory}")
+    if stat.S_IMODE(mode) != 0o700:
+        directory.chmod(0o700, follow_symlinks=False)
+    return directory
+
+
+def protect_existing_state_files() -> None:
+    directory = private_state_directory()
+    for path in (STATE, STATE.with_suffix(".tmp"), directory / "settings-export.json"):
+        try:
+            mode = path.lstat().st_mode
+            if stat.S_ISREG(mode):
+                if stat.S_IMODE(mode) != 0o600:
+                    path.chmod(0o600, follow_symlinks=False)
+            elif path == STATE:
+                raise OSError(f"Expected a regular state file at {path}")
+        except FileNotFoundError:
+            continue
+
+
 def read_state() -> dict:
+    protect_existing_state_files()
     try:
         value = json.loads(STATE.read_text())
         base = defaults()
@@ -72,15 +131,60 @@ def read_state() -> dict:
         base["modules"] = {**defaults()["modules"], **value.get("modules", {})}
         for module in base["modules"].values():
             module.setdefault("installed", True)
+        switches = base["alerts"] if isinstance(base["alerts"], dict) else {}
+        thresholds = base["thresholds"] if isinstance(base["thresholds"], dict) else {}
+        base["alerts"] = {}
+        base["thresholds"] = {}
+        # Keep finite values saved before the threshold editor imposed bounds.
+        for kind, rule in ALERT_RULES.items():
+            threshold = parse_threshold(thresholds.get(kind))
+            base["alerts"][kind] = parse_alert_switch(switches.get(kind)) is not False
+            base["thresholds"][kind] = rule["default"] if threshold is None else threshold
+        if not isinstance(base["warningMessages"], dict):
+            base["warningMessages"] = {}
         return base
-    except (OSError, json.JSONDecodeError, TypeError):
+    except (FileNotFoundError, json.JSONDecodeError, TypeError):
         return defaults()
 
 
-def write_state(value: dict) -> None:
-    STATE.parent.mkdir(parents=True, exist_ok=True)
-    TMP.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
-    os.replace(TMP, STATE)
+def write_private_json(path: Path, value: dict) -> None:
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=f".{path.name}-", delete=False) as stream:
+            temporary_path = Path(stream.name)
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump(value, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary_path.replace(path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
+@contextmanager
+def state_lock():
+    private_state_directory()
+    # Lock a stable inode because each commit replaces state.json.
+    fd = os.open(STATE.with_suffix(".lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def edit_state():
+    with state_lock():
+        state = read_state()
+        before = deepcopy(state)
+        yield state
+        if state != before:
+            write_private_json(STATE, state)
 
 
 _FAN_TEMP = {"at": 0.0, "value": None}
@@ -159,7 +263,38 @@ def gpu_usage() -> int | None:
     return None
 
 
+def cpu_times() -> tuple[int, int] | None:
+    try:
+        with Path("/proc/stat").open() as stats:
+            fields = stats.readline().split()
+        if fields[0] != "cpu" or len(fields) < 9:
+            return None
+        # Guest times are already included in user and nice.
+        times = [int(value) for value in fields[1:9]]
+        return sum(times), times[3] + times[4]
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def network_counters() -> dict:
+    counters = {"rx": 0, "tx": 0}
+    try:
+        for line in Path("/proc/net/dev").read_text().splitlines()[2:]:
+            iface, data = line.split(":", 1)
+            if iface.strip() == "lo":
+                continue
+            fields = data.split()
+            counters["rx"] += int(fields[0])
+            counters["tx"] += int(fields[8])
+    except (OSError, ValueError, IndexError):
+        pass
+    return counters
+
+
 def metrics() -> dict:
+    state = read_state()
+    start_cpu = cpu_times()
+    sample_until = time.monotonic() + 0.2
     mem = {}
     try:
         for line in Path("/proc/meminfo").read_text().splitlines():
@@ -170,43 +305,37 @@ def metrics() -> dict:
     total = mem.get("MemTotal", 0)
     available = mem.get("MemAvailable", 0)
     used = max(0, total - available)
-    net = {"rx": 0, "tx": 0}
-    try:
-        for line in Path("/proc/net/dev").read_text().splitlines()[2:]:
-            iface, data = line.split(":", 1)
-            if iface.strip() == "lo":
-                continue
-            fields = data.split()
-            net["rx"] += int(fields[0])
-            net["tx"] += int(fields[8])
-    except (OSError, ValueError, IndexError):
-        pass
     disk = shutil.disk_usage("/")
     temperature = temperatures()
-    threshold_state = read_state().get("thresholds", {})
-    warnings = read_state().get("warningMessages", {})
     cores = os.cpu_count() or 1
-    load1 = os.getloadavg()[0]
-    cpu_percent = round((load1 / cores) * 100, 1)
     try:
         uptime = int(float(Path("/proc/uptime").read_text().split()[0]))
     except (OSError, ValueError, IndexError):
         uptime = 0
     memory_percent = round(used * 100 / total, 1) if total else None
     disk_percent = round(disk.used * 100 / disk.total, 1)
+    cpu_percent = None
+    if start_cpu is not None:
+        time.sleep(max(0, sample_until - time.monotonic()))
+        end_cpu = cpu_times()
+        if end_cpu is not None:
+            elapsed = end_cpu[0] - start_cpu[0]
+            idle = end_cpu[1] - start_cpu[1]
+            if elapsed > 0 and 0 <= idle <= elapsed:
+                cpu_percent = round(100 * (elapsed - idle) / elapsed, 1)
+    readings = {"cpu": cpu_percent, "temperature": temperature["current"],
+                "memory": memory_percent, "disk": disk_percent}
     alerts = []
-    if cpu_percent >= float(threshold_state.get("cpu", 90)):
-        msg = warnings.get("cpu", "CPU usage {value}% exceeds threshold {threshold}%".format(value=cpu_percent, threshold=threshold_state.get("cpu", 90)))
-        alerts.append({"kind": "cpu", "value": cpu_percent, "threshold": threshold_state.get("cpu", 90), "message": msg})
-    if memory_percent is not None and memory_percent >= float(threshold_state.get("memory", 90)):
-        msg = warnings.get("memory", "Memory usage {value}% exceeds threshold {threshold}%".format(value=memory_percent, threshold=threshold_state.get("memory", 90)))
-        alerts.append({"kind": "memory", "value": memory_percent, "threshold": threshold_state.get("memory", 90), "message": msg})
-    if disk_percent >= float(threshold_state.get("disk", 90)):
-        msg = warnings.get("disk", "Disk usage {value}% exceeds threshold {threshold}%".format(value=disk_percent, threshold=threshold_state.get("disk", 90)))
-        alerts.append({"kind": "disk", "value": disk_percent, "threshold": threshold_state.get("disk", 90), "message": msg})
-    if temperature["current"] is not None and temperature["current"] >= float(threshold_state.get("temperature", 85)):
-        msg = warnings.get("temperature", "Temperature {value}°C exceeds threshold {threshold}°C".format(value=temperature["current"], threshold=threshold_state.get("temperature", 85)))
-        alerts.append({"kind": "temperature", "value": temperature["current"], "threshold": threshold_state.get("temperature", 85), "message": msg})
+    for kind, rule in ALERT_RULES.items():
+        value = readings[kind]
+        threshold = state["thresholds"][kind]
+        if not state["alerts"][kind] or value is None or value < threshold:
+            continue
+        unit = rule["unit"]
+        message = state["warningMessages"].get(kind) or (
+            f"{rule['label']} is {value:g}{unit}. The warning threshold is {threshold:g}{unit}."
+        )
+        alerts.append({"kind": kind, "value": value, "threshold": threshold, "message": message})
     return {
         "timestamp": int(time.time()),
         "cores": cores,
@@ -215,7 +344,7 @@ def metrics() -> dict:
         "load": list(os.getloadavg()),
         "memory": {"used_kb": used, "total_kb": total, "percent": memory_percent},
         "disk": {"used": disk.used, "total": disk.total, "free": disk.free, "percent": disk_percent},
-        "network": net,
+        "network": network_counters(),
         "temperature": temperature,
         "gpu": {"profile": "amd" if "session_restore=amd" in Path("/proc/cmdline").read_text() else "intel", "usage": gpu_usage()},
         "battery": battery_state(),
@@ -442,17 +571,17 @@ def fan_status() -> dict:
     return {"backend": "none", "mode": "firmware", "fans": [], "live": False}
 
 
-def clipboard(state: dict) -> dict:
+def clipboard() -> dict:
     current = ""
     try:
         current = subprocess.check_output(["wl-paste", "--no-newline"], text=True, stderr=subprocess.DEVNULL, timeout=2)[:4000]
     except (OSError, subprocess.SubprocessError):
         pass
-    history = state.setdefault("clipboard", [])
-    if current and (not history or history[0] != current):
-        history.insert(0, current)
-        del history[30:]
-        write_state(state)
+    with edit_state() as state:
+        history = state["clipboard"]
+        if current and (not history or history[0] != current):
+            history.insert(0, current)
+            del history[30:]
     return {"current": current, "history": history, "pins": state.get("clipboardPins", [])}
 
 
@@ -531,44 +660,21 @@ def wifi_status() -> dict:
 
 
 def wifi_networks() -> list[dict]:
-    """Nearby networks, connected first, then strongest first."""
+    """Read NetworkManager's cached list through Omarchy."""
     rows = command_json(["omarchy-network-wifi", "list", "--json"])
-    if not isinstance(rows, list):
-        return []
-    networks = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        ssid = str(row.get("ssid") or "").strip()
-        if not ssid:
-            continue
-        networks.append({
-            "ssid": ssid,
-            "signal": int(row.get("signal") or 0),
-            "security": str(row.get("security") or ""),
-            "bands": [str(band) for band in (row.get("bands") or [])],
-            "connected": row.get("connected") is True,
-            "known": row.get("known") is True,
-        })
-    networks.sort(key=lambda net: (not net["connected"], -net["signal"]))
-    return networks[:10]
+    return rows if isinstance(rows, list) else []
 
 
-def network_data(state: dict) -> dict:
+def network_details(state: dict) -> dict:
     presets = dns_presets()
-    identity = connection_identity()
-    wifi = wifi_status()
     return {
         "speedtest": state.get("speedtest", {}),
-        "traffic": metrics().get("network", {}),
-        "wifi": wifi,
-        "wifiError": "" if wifi else "Wi-Fi controls unavailable",
-        "networks": wifi_networks(),
+        "traffic": network_counters(),
         "dns": presets,
         "activeDns": next((p["id"] for p in presets if p["active"]), ""),
         "dnsState": dns_state(presets),
         "dnsError": "" if presets else "DNS controls unavailable",
-        "identity": identity,
+        "identity": connection_identity(),
     }
 
 
@@ -709,6 +815,10 @@ def strip_tracking(url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(kept), parts.fragment))
 
 
+def shelf_revision(items: list) -> str:
+    return sha256(json.dumps(items).encode()).hexdigest()
+
+
 def module_data(module: str, state: dict) -> object:
     if module == "monitor":
         return metrics()
@@ -737,11 +847,17 @@ def module_data(module: str, state: dict) -> object:
     if module == "audio":
         return audio_data()
     if module == "clipboard":
-        return clipboard(state)
+        return clipboard()
     if module == "shelf":
-        return {"items": state.get("shelf", [])}
+        items = state["shelf"]
+        return {"items": items, "revision": shelf_revision(items)}
     if module == "network":
-        return network_data(state)
+        wifi = wifi_status()
+        return {**network_details(state), "wifi": wifi,
+                "wifiError": "" if wifi else "Wi-Fi controls unavailable",
+                "networks": wifi_networks() if wifi.get("radio") == "on" else []}
+    if module == "network-details":
+        return network_details(state)
     if module == "snippets":
         items = [item if isinstance(item, dict) else {"label": str(item)[:40], "text": str(item)}
                  for item in state.get("snippets", [])]
@@ -797,35 +913,36 @@ def reboot_into_gpu_profile(target: str) -> None:
         )
 
 
-def perform_action(name: str, args: list[str], state: dict) -> dict:
+def perform_action(name: str, args: list[str]) -> dict:
     if name == "set-warning" and len(args) >= 2:
         kind, message = args[0], " ".join(args[1:])
-        warnings = state.setdefault("warningMessages", {})
-        warnings[kind] = message
-        write_state(state)
-        return {"ok": True, "warning": warnings.get(kind)}
+        with edit_state() as state:
+            state["warningMessages"][kind] = message
+        return {"ok": True, "warning": message}
     elif name == "shelf-add" and args:
         item = " ".join(args)[:4000]
-        state.setdefault("shelf", []).insert(0, item)
-        state["shelf"] = state["shelf"][:50]
-        write_state(state)
+        with edit_state() as state:
+            state["shelf"].insert(0, item)
+            del state["shelf"][50:]
         return {"ok": True, "items": state["shelf"]}
     elif name == "shelf-remove" and args:
-        items = state.setdefault("shelf", [])
         index = int(args[0])
-        if 0 <= index < len(items):
-            items.pop(index)
-            write_state(state)
+        with edit_state() as state:
+            items = state["shelf"]
+            if len(args) > 1 and args[1] != shelf_revision(items):
+                return {"ok": False, "error": "Shelf changed", "items": items}
+            if 0 <= index < len(items):
+                items.pop(index)
         return {"ok": True, "items": state["shelf"]}
     elif name == "shelf-add-current":
         try:
             item = subprocess.check_output(["wl-paste", "--no-newline"], text=True, stderr=subprocess.DEVNULL, timeout=2)[:4000]
         except (OSError, subprocess.SubprocessError):
             item = ""
-        if item:
-            state.setdefault("shelf", []).insert(0, item)
-            state["shelf"] = state["shelf"][:50]
-            write_state(state)
+        with edit_state() as state:
+            if item:
+                state["shelf"].insert(0, item)
+                del state["shelf"][50:]
         return {"ok": True, "items": state["shelf"]}
     elif name == "gpu-profile" and args:
         reboot_into_gpu_profile(args[0])
@@ -848,11 +965,11 @@ def perform_action(name: str, args: list[str], state: dict) -> dict:
     elif name == "focus-window" and args:
         subprocess.run(["hyprctl", "dispatch", "focuswindow", f"address:{args[0]}"], check=False, timeout=2)
     elif name == "copy" and args:
-        history = state.get("clipboard", [])
+        history = read_state()["clipboard"]
         if 0 <= int(args[0]) < len(history):
             subprocess.run(["wl-copy"], input=history[int(args[0])], text=True, check=False, timeout=2)
     elif name == "copy-pin" and args:
-        pins = state.get("clipboardPins", [])
+        pins = read_state()["clipboardPins"]
         try:
             index = int(args[0])
         except ValueError:
@@ -913,8 +1030,8 @@ def perform_action(name: str, args: list[str], state: dict) -> dict:
     elif name == "quick-toggle" and args:
         if args[0] == "idle":
             subprocess.run(["omarchy", "toggle", "idle"], check=False, timeout=5)
-            state.setdefault("quickToggles", {})["idle"] = "toggled"
-            write_state(state)
+            with edit_state() as state:
+                state["quickToggles"]["idle"] = "toggled"
         elif args[0] == "lock":
             subprocess.run(["loginctl", "lock-session"], check=False, timeout=5)
         elif args[0] == "trash":
@@ -953,12 +1070,12 @@ def perform_action(name: str, args: list[str], state: dict) -> dict:
             mbps = round(float(raw.strip()) * 8 / 1_000_000, 1)
         except (OSError, subprocess.SubprocessError, ValueError):
             return {"ok": False, "error": "speed test failed"}
-        state["speedtest"] = {"mbps": mbps, "at": int(time.time())}
-        write_state(state)
+        with edit_state() as state:
+            state["speedtest"] = {"mbps": mbps, "at": int(time.time())}
         return {"ok": True, "mbps": mbps, "seconds": round(time.time() - started, 1)}
     elif name == "snippet-copy" and args:
         try:
-            item = state.get("snippets", [])[int(args[0])]
+            item = read_state()["snippets"][int(args[0])]
         except (ValueError, IndexError):
             return {"ok": False, "error": "no such snippet"}
         text = item.get("text", "") if isinstance(item, dict) else str(item)
@@ -968,17 +1085,17 @@ def perform_action(name: str, args: list[str], state: dict) -> dict:
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return {"ok": True}
     elif name == "snippet-remove" and args:
-        try:
-            state.get("snippets", []).pop(int(args[0]))
-        except (ValueError, IndexError):
-            return {"ok": False, "error": "no such snippet"}
-        write_state(state)
+        with edit_state() as state:
+            try:
+                state["snippets"].pop(int(args[0]))
+            except (ValueError, IndexError):
+                return {"ok": False, "error": "no such snippet"}
         return {"ok": True, "items": state.get("snippets", [])}
     elif name == "snippet-add" and len(args) >= 2:
-        items = state.setdefault("snippets", [])
-        items.append({"label": args[0][:60], "text": " ".join(args[1:])[:4000]})
-        del items[:-20]
-        write_state(state)
+        with edit_state() as state:
+            items = state["snippets"]
+            items.append({"label": args[0][:60], "text": " ".join(args[1:])[:4000]})
+            del items[:-20]
         return {"ok": True, "items": items}
     elif name == "clean" and args:
         target = next((row for row in cleanup_targets() if row["id"] == args[0]), None)
@@ -1022,11 +1139,15 @@ def perform_action(name: str, args: list[str], state: dict) -> dict:
             return {"ok": True, "value": value == "true", "natural": value == "true"}
         return {"ok": False, "error": "unknown setting"}
     elif name == "settings-export":
-        payload = {key: state.get(key) for key in
-                   ("thresholds", "alerts", "warningMessages", "modules", "snippets", "clipboardPins")}
+        if args and args != ["--include-personal-data"]:
+            return {"ok": False, "error": "Expected --include-personal-data"}
+        keys = ("thresholds", "alerts", "warningMessages", "modules")
+        if args:
+            keys += ("snippets", "clipboardPins")
         path = STATE.parent / "settings-export.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        with state_lock():
+            state = read_state()
+            write_private_json(path, {key: state[key] for key in keys})
         return {"ok": True, "path": str(path)}
     elif name == "layout-save":
         saved = []
@@ -1041,11 +1162,11 @@ def perform_action(name: str, args: list[str], state: dict) -> dict:
                           "address": str(window.get("address", "")),
                           "x": int(at[0]), "y": int(at[1]),
                           "w": int(size[0]), "h": int(size[1])})
-        state["layout"] = {"at": int(time.time()), "windows": saved}
-        write_state(state)
+        with edit_state() as state:
+            state["layout"] = {"at": int(time.time()), "windows": saved}
         return {"ok": True, "count": len(saved)}
     elif name == "layout-restore":
-        saved = (state.get("layout") or {}).get("windows", [])
+        saved = (read_state()["layout"] or {}).get("windows", [])
         live = {str(window.get("address", "")): window for window in windows() if isinstance(window, dict)}
         restored = 0
         for item in saved:
@@ -1065,19 +1186,19 @@ def perform_action(name: str, args: list[str], state: dict) -> dict:
             restored += 1
         return {"ok": restored > 0, "restored": restored}
     elif name == "clipboard-pin" and args:
-        try:
-            item = state.get("clipboard", [])[int(args[0])]
-        except (ValueError, IndexError):
-            return {"ok": False, "error": "no such entry"}
-        pins = state.setdefault("clipboardPins", [])
-        if item not in pins:
-            pins.insert(0, str(item)[:4000])
-            del pins[20:]
-            write_state(state)
+        with edit_state() as state:
+            try:
+                item = state["clipboard"][int(args[0])]
+            except (ValueError, IndexError):
+                return {"ok": False, "error": "no such entry"}
+            pins = state["clipboardPins"]
+            if item not in pins:
+                pins.insert(0, str(item)[:4000])
+                del pins[20:]
         return {"ok": True, "pins": pins}
     elif name == "clipboard-clear":
-        state["clipboard"] = []
-        write_state(state)
+        with edit_state() as state:
+            state["clipboard"] = []
         return {"ok": True}
     elif name == "clean-url":
         try:
@@ -1092,7 +1213,7 @@ def perform_action(name: str, args: list[str], state: dict) -> dict:
         return {"ok": bool(cleaned), "text": cleaned}
     elif name == "shelf-open" and args:
         try:
-            item = str(state.get("shelf", [])[int(args[0])]).strip()
+            item = str(read_state()["shelf"][int(args[0])]).strip()
         except (ValueError, IndexError):
             return {"ok": False, "error": "no such item"}
         if not item.startswith(("http://", "https://", "/", "file://", "~/")):
@@ -1101,16 +1222,15 @@ def perform_action(name: str, args: list[str], state: dict) -> dict:
         subprocess.run(["xdg-open", target], check=False, timeout=5)
         return {"ok": True}
     elif name == "shelf-clear":
-        state["shelf"] = []
-        write_state(state)
+        with edit_state() as state:
+            state["shelf"] = []
         return {"ok": True}
 
 
 def main() -> int:
     action = sys.argv[1] if len(sys.argv) > 1 else "state"
-    state = read_state()
     if action == "state":
-        print(json.dumps({"state": state, "modules": MODULES}))
+        print(json.dumps({"state": read_state(), "modules": MODULES, "alertRules": ALERT_RULES}))
     elif action == "metrics":
         print(json.dumps(metrics()))
     elif action == "upstream":
@@ -1118,50 +1238,59 @@ def main() -> int:
     elif action == "windows":
         print(json.dumps(windows()))
     elif action == "data" and len(sys.argv) > 2:
-        print(json.dumps(module_data(sys.argv[2], state)))
+        print(json.dumps(module_data(sys.argv[2], read_state())))
     elif action == "search" and len(sys.argv) > 2:
-        print(json.dumps(command_results(" ".join(sys.argv[2:]), state)))
+        print(json.dumps(command_results(" ".join(sys.argv[2:]), read_state())))
     elif action == "action" and len(sys.argv) > 2:
-        result = perform_action(sys.argv[2], sys.argv[3:], state)
+        result = perform_action(sys.argv[2], sys.argv[3:])
         print(json.dumps(result))
     elif action == "toggle" and len(sys.argv) > 2:
         module = sys.argv[2]
-        if module in state["modules"]:
-            state["modules"][module]["enabled"] = not state["modules"][module].get("enabled", True)
-            write_state(state)
+        with edit_state() as state:
+            if module in state["modules"]:
+                state["modules"][module]["enabled"] = not state["modules"][module].get("enabled", True)
         print(json.dumps(state))
     elif action == "favorite" and len(sys.argv) > 2:
         module = sys.argv[2]
-        if module in state["modules"]:
-            state["modules"][module]["favorite"] = not state["modules"][module].get("favorite", False)
-            write_state(state)
+        with edit_state() as state:
+            if module in state["modules"]:
+                state["modules"][module]["favorite"] = not state["modules"][module].get("favorite", False)
         print(json.dumps(state))
     elif action == "lifecycle" and len(sys.argv) > 3:
         module, operation = sys.argv[2:4]
-        if module in state["modules"] and operation in {"install", "remove"}:
-            state["modules"][module]["installed"] = operation == "install"
-            if operation == "remove":
-                state["modules"][module]["enabled"] = False
-            write_state(state)
+        with edit_state() as state:
+            if module in state["modules"] and operation in {"install", "remove"}:
+                state["modules"][module]["installed"] = operation == "install"
+                if operation == "remove":
+                    state["modules"][module]["enabled"] = False
         print(json.dumps(state))
     elif action == "onboard":
-        state["onboardingComplete"] = True
-        write_state(state)
+        with edit_state() as state:
+            state["onboardingComplete"] = True
         print(json.dumps(state))
     elif action == "set" and len(sys.argv) > 4:
         section, key, value = sys.argv[2:5]
-        if section in state and isinstance(state[section], dict):
+        if section in {"alerts", "thresholds"}:
+            if key not in ALERT_RULES:
+                print(json.dumps({"ok": False, "error": f"Unknown warning: {key}"}))
+                return 2
+            if section == "alerts":
+                value = parse_alert_switch(value)
+            else:
+                value = parse_threshold(value)
+                if value is not None and not 0 <= value <= ALERT_RULES[key]["maximum"]:
+                    value = None
+            if value is None:
+                print(json.dumps({"ok": False, "error": "Invalid warning setting"}))
+                return 2
+        with edit_state() as state:
+            if section not in state or not isinstance(state[section], dict):
+                print(json.dumps({"ok": False, "error": f"unknown section: {section}"}))
+                return 2
             state[section][key] = value
-            write_state(state)
-            print(json.dumps(state))
-        else:
-            print(json.dumps({"ok": False, "error": f"unknown section: {section}"}))
-            return 2
+        print(json.dumps(state))
     elif action == "set-warning" and len(sys.argv) > 4:
-        kind, message = sys.argv[2], " ".join(sys.argv[3:])
-        state.setdefault("warningMessages", {})[kind] = message
-        write_state(state)
-        print(json.dumps({"ok": True, "warning": state["warningMessages"].get(kind)}))
+        print(json.dumps(perform_action("set-warning", sys.argv[2:])))
     else:
         print(json.dumps({"ok": False, "error": "unknown action"}))
         return 2

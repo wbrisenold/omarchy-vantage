@@ -11,7 +11,7 @@
 **Key Functions**:
 - `defaults()` - return default state dictionary
 - `read_state()` - read state from JSON file with defaults fallback
-- `write_state(value)` - write state to JSON atomically
+- `edit_state()` - lock, read, and commit a state update atomically
 - `module_data(module, state)` - get data for a specific module
 
 **State Structure**:
@@ -29,5 +29,4 @@
 **Usage**:
 - Initialize state: `defaults()`
 - Read current state: `read_state()`
-- Update module enablement: `state["modules"][module_id]["enabled"] = True/False`
-- Write updated state: `write_state(state)`
+- Update module enablement inside `with edit_state() as state:` using `state["modules"][module_id]["enabled"] = enabled`

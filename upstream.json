@@ -4,20 +4,24 @@
   "api": "https://api.github.com/repos/vorssaint/vorssaint-utils",
   "pinned": {
     "version": "v3.4.6",
-    "commit": "e8ed184cc26b77bf198dce11f337ce4852c125ac",
+    "commit": "e0dd1fcd05a8b65a19f5d584d6d3e986ac9b633a",
     "released": "2026-12-06T03:06:00Z",
-    "mirrored": "2026-12-11",
+    "mirrored": "2026-12-12",
     "reviewed": [
       "941d734 feat(menu-bar): optionally open a metric's details from the combined item",
       "d2b3333 fix(notch): avoid fullscreen jitter while dragging files over Dynamic Island",
       "19be2c5 fix(notch): keep the island's clicks beside menu bar items at the camera",
-      "95c4d6b fix(menu-panel): close on a click away while Quick Toggles shows"
+      "95c4d6b fix(menu-panel): close on a click away while Quick Toggles shows",
+      "1f878d5..e0dd1fc reviewed 23 upstream commits after e8ed184; no changes to mirrored panel or network code"
     ],
     "notPorted": [
       "Dynamic Island and notch click handling: macOS only, no Omarchy equivalent",
       "menuBarReadingClicks setting: the Vantage bar widget already opens the panel on click",
       "Switcher exclusive fullscreen fix: macOS only",
-      "Quick Toggles dismissal hold: the Omarchy panel does not close when a toggle opens another app"
+      "Quick Toggles dismissal hold: the Omarchy panel does not close when a toggle opens another app",
+      "macOS-specific menu bar window, focus, input, audio limiter, display restoration, Finder and auto-quit changes use platform APIs",
+      "Vantage's cleaner has a fixed list of cache folders without grouped selections or paged results",
+      "Battery-aware Keep Awake is a separate feature; Vantage delegates its current toggle to Omarchy"
     ]
   },
   "mirrors": [

@@ -19,6 +19,8 @@ A control centre in the Omarchy bar, providing system stats, network, audio, pro
 
 Everything runs locally. Python does the system reads; QML draws the panel.
 
+**Export settings** writes an owner-only copy to `~/.local/state/omarchy/vantage/settings-export.json`. To include clipboard pins and snippets in a private backup, run `python3 vantage.py action settings-export --include-personal-data` from the plugin directory.
+
 ## Install
 ```bash
 omarchy plugin add https://github.com/wbrisenold/omarchy-vantage --enable
