@@ -270,17 +270,20 @@ def command_json(command: list[str]) -> object:
 def processes() -> list:
     try:
         raw = subprocess.check_output(
-            ["ps", "-eo", "pid=,comm=,%cpu=,%mem=,user=", "--sort=-%cpu"],
+            ["ps", "-eo", "pid=,%cpu=,%mem=,user=,comm=", "--sort=-%cpu"],
             text=True, stderr=subprocess.DEVNULL, timeout=2,
         )
-        rows = []
-        for line in raw.splitlines()[:80]:
-            parts = line.split(None, 4)
-            if len(parts) == 5:
-                rows.append({"pid": int(parts[0]), "name": parts[1], "cpu": float(parts[2]), "memory": float(parts[3]), "user": parts[4]})
-        return rows
-    except (OSError, subprocess.SubprocessError, ValueError):
+    except (OSError, subprocess.SubprocessError):
         return []
+    rows = []
+    for line in raw.splitlines()[:80]:
+        # comm comes last: a process name can hold spaces ("GUI Thread").
+        try:
+            pid, cpu, memory, user, name = line.split(None, 4)
+            rows.append({"pid": int(pid), "name": name, "cpu": float(cpu), "memory": float(memory), "user": user})
+        except ValueError:
+            continue
+    return rows
 
 
 def audio() -> dict:
