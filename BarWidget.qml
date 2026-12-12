@@ -106,13 +106,9 @@ BarWidget {
     }
   }
 
-  Timer {
-    interval: 10000
-    repeat: true
-    running: true
-    triggeredOnStart: true
-    onTriggered: root.refreshMetrics()
-  }
+  // One read at start fills the bar label. After that, Python runs only when
+  // the panel opens: the panel reads metrics and hands the same answer back.
+  Component.onCompleted: root.refreshMetrics()
 
   Loader {
     id: panelLoader
@@ -135,7 +131,7 @@ BarWidget {
     function openModule(id: string): void { root.openModule(id) }
     function refresh(): void {
       root.refreshMetrics()
-      if (panelLoader.item && panelLoader.item.refresh) panelLoader.item.refresh()
+      if (panelLoader.item && panelLoader.item.refresh) panelLoader.item.refresh(true)
     }
   }
 

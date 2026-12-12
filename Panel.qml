@@ -34,6 +34,10 @@ Panel {
   property string query: ""
   property var cpuHistory: []
   property var memHistory: []
+  property string warningNotice: ""
+  property var warningRules: ({})
+  property string thresholdKind: ""
+  readonly property var editedWarning: root.warningRules[root.thresholdKind] || null
   property var collapsedGroups: ({})
   // Which page the in-flight data request belongs to. One Process serves every
   // page, so a slow answer (the Settings upstream check) must not land on a
@@ -51,6 +55,12 @@ Panel {
   // needs one, a passphrase typed into a field (sent over stdin, not argv).
   property string wifiNotice: ""
   property string wifiPrompt: ""
+  property var wifiStatus: null
+  property var wifiNetworks: []
+  property var networkDetails: ({})
+  property double lastWifiScan: 0
+  property bool wifiScanPending: false
+  readonly property bool networkVisible: root.opened && root.activeTab === 1 && root.activeModule === ""
 
   // ---------------------------------------------------------------- tokens
   // Vorssaint dark palette: systemBlue accent, white@7.5% cards, white@11%
@@ -135,7 +145,14 @@ Panel {
   }
 
   // ---------------------------------------------------------------- rows
+  function warningRows() {
+    return (root.metrics.alerts || []).map(alert => ({
+      kind: "warning", glyph: "󰀦", title: String(alert.message),
+      caption: "Edit threshold", chevron: true, act: "warning-settings", arg: alert.kind
+    }))
+  }
   function rowsFor(tab) {
+    if (tab === 0) return root.warningRows()
     if (tab === 1) return networkRows()
     if (tab === 2) return processRows()
     if (tab === 3) return audioRows()
@@ -146,7 +163,6 @@ Panel {
   }
   function rows() {
     if (root.activeModule !== "") return root.detailRows()
-    if (root.activeTab === 0) return []
     return root.rowsFor(root.activeTab)
   }
   function rowCount() {
@@ -159,17 +175,18 @@ Panel {
   }
 
   function networkRows() {
-    var m = root.moduleData || ({})
+    var m = root.networkDetails
     var n = root.metrics.network || m.traffic || ({})
-    var wifi = m.wifi || ({})
+    var wifi = root.wifiStatus || ({})
     var on = wifi.radio === "on"
     var rows = [{ kind: "header", title: "Wi-Fi" }]
-    if (root.wifiNotice !== "") rows.push({ glyph: "󰅚", title: root.wifiNotice, kind: "value" })
-    if (m.wifiError) {
-      rows.push({ glyph: "󰅚", title: String(m.wifiError), caption: "The network CLI did not answer", kind: "value" })
-    } else if (!m.wifi) {
+    var notice = wifiProc.joinTarget ? "Connecting to " + wifiProc.joinTarget + "…" : root.wifiNotice
+    if (notice) rows.push({ glyph: "󰅚", title: notice, kind: "value" })
+    if (root.wifiStatus === null) {
       // No radio state yet: show the wait, not a switch in the off position.
       rows.push({ glyph: "󰖩", title: "Wi-Fi", caption: "Reading network state…", kind: "value" })
+    } else if (!wifi.radio) {
+      rows.push({ glyph: "󰅚", title: "Wi-Fi controls unavailable", caption: "The network CLI did not answer", kind: "value" })
     } else {
       rows.push({
         glyph: on ? "󰖩" : "󰖪", title: "Wi-Fi",
@@ -187,20 +204,27 @@ Panel {
         } else {
           rows.push({ glyph: "󰖪", title: "Not connected", caption: "Choose a network below", kind: "value" })
         }
-        rows.push({ glyph: "󰑓", title: "Scan for networks", caption: "Refresh the list", kind: "action", act: "wifi-scan" })
-        var nets = Array.isArray(m.networks) ? m.networks : []
+        rows.push({ glyph: "󰑓", title: "Scan for networks",
+          caption: wifiNetworksProc.scanning ? "Looking for networks…"
+            : root.wifiScanPending ? "Scan queued…"
+            : wifiNetworksProc.scanFailed ? "Scan failed · try again" : "Refresh the list",
+          kind: "action", act: "wifi-scan" })
+        var nets = root.wifiNetworks
+        var statusMatchesList = nets.some(net => net.ssid === wifi.ssid)
         for (var w = 0; w < nets.length; w++) {
           var net = nets[w]
+          var connected = wifi.connected && (statusMatchesList ? net.ssid === wifi.ssid : net.connected)
           var bands = Array.isArray(net.bands) ? net.bands.join("/") : ""
           rows.push({
             glyph: "󰖩", title: String(net.ssid || "network"),
-            caption: [root.wifiSecurity(net), net.signal + "%", bands ? bands + " GHz" : ""].filter(Boolean).join(" · "),
-            kind: net.connected === true ? "value" : "select",
-            checked: net.connected === true,
-            act: net.connected === true ? "" : "wifi-connect", arg: String(net.ssid || "")
+            caption: [net.security === "open" ? "Open" : net.security,
+              net.signal + "%", bands ? bands + " GHz" : ""].filter(Boolean).join(" · "),
+            kind: connected ? "value" : "select",
+            checked: connected,
+            act: connected ? "" : "wifi-connect", arg: net.ssid
           })
         }
-        if (nets.length === 0)
+        if (nets.length === 0 && !wifiNetworksProc.running)
           rows.push({ glyph: "󰖪", title: "No networks found", caption: "Scan to look again", kind: "value" })
         rows.push({ glyph: "󰒓", title: "Band", caption: "Wi-Fi frequency", value: root.wifiBandLabel(wifi.band_selected), kind: "action", act: "wifi-band" })
         if (wifi.gateway)
@@ -283,48 +307,67 @@ Panel {
     if (!band || band === "auto") return "Automatic"
     return String(band) + " GHz"
   }
-  function wifiSecurity(net) {
-    var value = String((net && net.security) || "").trim()
-    return value === "" || value === "--" ? "Open" : value
-  }
-  function wifiIsOpen(net) {
-    var value = String((net && net.security) || "").trim().toLowerCase()
-    return value === "" || value === "--" || value === "open" || value === "none"
-  }
-  // A saved profile reconnects without a prompt; an open network needs no
-  // secret at all; anything else asks for the passphrase first.
   function askWifi(ssid) {
-    var nets = Array.isArray((root.moduleData || {}).networks) ? root.moduleData.networks : []
-    var target = null
-    for (var i = 0; i < nets.length; i++) if (nets[i].ssid === ssid) target = nets[i]
-    if (target && (target.known === true || root.wifiIsOpen(target))) root.connectWifi(ssid, "")
+    if (wifiProc.running) return
+    var target = root.wifiNetworks.find(net => net.ssid === ssid)
+    if (!target) return
+    var security = target.security.toLowerCase()
+    if (target.known || security === "open" || security === "owe") root.connectWifi(ssid, "")
     else root.wifiPrompt = ssid
   }
   function connectWifi(ssid, secret) {
-    if (wifiProc.running) return
-    var dev = ((root.moduleData || {}).wifi || {}).device || ""
-    var args = ["connect", ssid]
+    var dev = (root.wifiStatus || {}).device || ""
+    var args = ["connect"]
     if (dev !== "") args.push("--interface", dev)
     if (secret !== "") args.push("--password-stdin")
-    root.runWifi(args, secret, "connect", ssid)
+    args.push("--", ssid)
+    root.runWifi(args, secret)
   }
-  function runWifi(args, secret, action, ssid) {
+  function runWifi(args, secret) {
     if (wifiProc.running) return
-    root.wifiNotice = action === "connect" ? "Connecting to " + ssid + "…" : ""
-    wifiProc.pendingAction = action
-    wifiProc.pendingSsid = ssid || ""
+    // An earlier status read can finish after the action has changed the link.
+    wifiStatusProc.discard = wifiStatusProc.running
+    root.wifiNotice = ""
     wifiProc.secret = secret || ""
-    wifiProc.sendSecret = (secret || "") !== ""
-    wifiProc.command = ["omarchy-network-wifi"].concat(args)
+    wifiProc.command = ["omarchy-network-wifi", "--json"].concat(args)
     wifiProc.running = true
   }
   function cycleWifiBand() {
-    var wifi = (root.moduleData || {}).wifi || ({})
+    var wifi = root.wifiStatus || ({})
     var order = ["auto"]
     if (Array.isArray(wifi.band_available)) order = order.concat(wifi.band_available)
     var current = wifi.band_selected || "auto"
     var next = order[(Math.max(0, order.indexOf(current)) + 1) % order.length]
-    root.runWifi(["band", next], "", "band", "")
+    root.runWifi(["band", next])
+  }
+  function refreshWifiStatus() {
+    if (!root.networkVisible || wifiStatusProc.running || wifiProc.running) return
+    wifiStatusProc.discard = false
+    wifiStatusProc.running = true
+  }
+  function readWifiNetworks(scan) {
+    if (!root.networkVisible || wifiNetworksProc.scanning) return
+    if (scan) root.wifiScanPending = true
+    var wifi = root.wifiStatus || ({})
+    if (wifi.radio !== "on" || !wifi.device || wifiProc.running || wifiNetworksProc.running) return
+    scan = root.wifiScanPending
+    if (scan) {
+      root.wifiScanPending = false
+      root.lastWifiScan = Date.now()
+      wifiNetworksProc.scanFailed = false
+    }
+    wifiNetworksProc.command = ["timeout", scan ? "15s" : "5s", "omarchy-network-wifi", "--json",
+      scan ? "scan" : "list", "--interface", wifi.device]
+    wifiNetworksProc.running = true
+  }
+  function applyWifiStatus(status) {
+    var previous = root.wifiStatus || ({})
+    if (JSON.stringify(status) !== JSON.stringify(previous)) root.wifiStatus = status
+    if (previous.radio !== status.radio || previous.device !== status.device) {
+      root.wifiNetworks = []
+      root.lastWifiScan = 0
+      root.readWifiNetworks(false)
+    }
   }
   function closeWifiPrompt() {
     root.wifiPrompt = ""
@@ -490,6 +533,14 @@ Panel {
     var m = root.moduleData || ({})
     var rows = []
     if (root.activeModule === "settings") {
+      rows.push({ kind: "header", title: "Warnings" })
+      for (const kind in root.warningRules) {
+        var rule = root.warningRules[kind]
+        rows.push({ kind: "toggle", glyph: "󰀦", title: rule.label, caption: "Show warning",
+                    act: "warning-switch", arg: kind, checked: root.stateData.alerts[kind] })
+        rows.push({ kind: "action", title: rule.label + " threshold", chevron: true,
+                    act: "edit-threshold", arg: kind, value: root.stateData.thresholds[kind] + rule.unit })
+      }
       rows.push(root.upstreamRow(m.upstream || ({})))
       rows.push({ kind: "header", title: "Bar" })
       rows.push({
@@ -513,9 +564,12 @@ Panel {
         })
       }
       rows.push({ kind: "header", title: "Data" })
-      rows.push({ glyph: "󰁁", title: "Export settings", caption: "Writes settings-export.json", kind: "action", act: "settings-export", chevron: true })
+      rows.push({ glyph: "󰁁", title: "Export settings", caption: "Excludes clipboard pins and snippets", kind: "action", act: "settings-export", chevron: true })
       return rows
     }
+    // Search and the IPC call open this page, not the tab, so it shows the
+    // same rows the Processes tab does.
+    if (root.activeModule === "processes") return root.processRows()
     if (root.activeModule === "clipboard") {
       var hist = Array.isArray(m.history) ? m.history : []
       var pins = Array.isArray(m.pins) ? m.pins : []
@@ -538,7 +592,7 @@ Panel {
       rows.push({ kind: "header", title: "Shelf" })
       if (items.length === 0) rows.push({ glyph: "󰉉", title: "Shelf is empty", kind: "value" })
       for (var s = 0; s < Math.min(items.length, 8); s++)
-        rows.push({ glyph: "󰉉", title: String(items[s]).replace(/\s+/g, " ").slice(0, 46), caption: "Shelf item", kind: "button", actionText: "Remove", act: "shelf-remove", arg: String(s) })
+        rows.push({ glyph: "󰉉", title: String(items[s]).replace(/\s+/g, " ").slice(0, 46), caption: "Shelf item", kind: "button", actionText: "Remove", act: "shelf-remove", arg: String(s), arg2: m.revision })
       if (items.length > 0) {
         rows.push({ glyph: "󰊌", title: "Open first", caption: "Open the newest item", kind: "action", act: "shelf-open", arg: "0" })
         rows.push({ glyph: "󰆴", title: "Clear shelf", caption: "Remove every item", kind: "button", actionText: "Clear", act: "shelf-clear" })
@@ -691,10 +745,14 @@ Panel {
   }
 
   // ---------------------------------------------------------------- actions
-  function refresh() {
+  function refresh(rescan) {
     stateProc.running = true
     metricsProc.running = true
     refreshTab()
+    if (rescan === true && root.networkVisible) {
+      root.refreshWifiStatus()
+      root.readWifiNetworks(true)
+    }
   }
   function refreshTab() {
     if (root.activeModule !== "") {
@@ -710,18 +768,45 @@ Panel {
     return tab ? tab.id : ""
   }
   function loadModule(id) {
+    if (id === "network") {
+      networkDetailsProc.running = true
+      return
+    }
     root.dataRequest = id
     dataProc.command = ["/usr/bin/python3", root.corePath, "data", id]
     dataProc.running = true
   }
   function openModule(id) {
+    if (id === "network") {
+      root.selectTab(1)
+      return
+    }
+    root.thresholdKind = ""
     root.activeModule = id
     root.selectedIndex = 0
     root.query = ""
     root.moduleData = ({})
+    if (id === "settings" && !root.stateData.alerts) stateProc.running = true
     if (id !== "gpu-boot") root.loadModule(id)
   }
+  function openWarningSettings(kind) {
+    root.openModule("settings")
+    root.thresholdKind = kind
+  }
+  function saveWarningSetting(section, kind, value) {
+    if (alertProc.running) return
+    alertProc.command = ["/usr/bin/python3", root.corePath, "set", section, kind, String(value)]
+    alertProc.running = true
+  }
+  function revealRow(scroll, row) {
+    if (!row) return
+    var top = scroll.contentY
+    if (row.y < top || row.height > scroll.height) top = row.y
+    else if (row.y + row.height > top + scroll.height) top = row.y + row.height - scroll.height
+    scroll.contentY = Math.max(0, Math.min(scroll.contentHeight - scroll.height, top))
+  }
   function closeModule() {
+    root.thresholdKind = ""
     root.activeModule = ""
     root.selectedIndex = 0
     root.dataRequest = ""
@@ -751,6 +836,7 @@ Panel {
   function selectTab(index) {
     root.activeTab = Math.max(0, Math.min(root.tabs.length - 1, index))
     root.activeModule = ""
+    root.thresholdKind = ""
     root.selectedIndex = 0
     root.keyboardCursor = false
     root.dataRequest = ""
@@ -759,21 +845,24 @@ Panel {
   }
   function activateRow(row) {
     if (!row || row.kind === "header") return
-    if (row.act === "wifi-radio") root.runWifi([((root.moduleData || {}).wifi || {}).radio === "on" ? "off" : "on"], "", "radio", "")
-    else if (row.act === "wifi-scan") root.runWifi(["scan"], "", "scan", "")
+    if (row.act === "wifi-radio") root.runWifi([(root.wifiStatus || {}).radio === "on" ? "off" : "on"])
+    else if (row.act === "wifi-scan") root.readWifiNetworks(true)
     else if (row.act === "wifi-connect") root.askWifi(row.arg)
     else if (row.act === "wifi-band") root.cycleWifiBand()
     else if (row.act === "wifi-disconnect") {
-      var wifiDev = ((root.moduleData || {}).wifi || {}).device || ""
-      root.runWifi(wifiDev === "" ? ["disconnect"] : ["disconnect", wifiDev], "", "disconnect", "")
+      var wifiDev = (root.wifiStatus || {}).device || ""
+      root.runWifi(wifiDev === "" ? ["disconnect"] : ["disconnect", wifiDev])
     }
     else if (row.act === "open-router") root.runAction("open-router")
     else if (row.kind === "switch") root.toggleModule(row.module)
     else if (row.act === "dns") root.applyDns(row.arg)
     else if (row.act === "identity") root.applyIdentity(row.arg)
     else if (row.act === "bar-metric") root.setBarMetric(row.arg)
+    else if (row.act === "warning-settings") root.openWarningSettings(row.arg)
+    else if (row.act === "edit-threshold") root.thresholdKind = row.arg
+    else if (row.act === "warning-switch") root.saveWarningSetting("alerts", row.arg, !row.checked)
     else if (row.module) root.openModule(row.module)
-    else if (row.act) root.runAction(row.act, row.arg)
+    else if (row.act) root.runAction(row.act, row.arg, row.arg2)
   }
   function toggleGroup(title) {
     var next = Object.assign({}, root.collapsedGroups)
@@ -808,6 +897,7 @@ Panel {
           var parsed = JSON.parse(String(text))
           root.stateData = parsed.state || ({})
           root.catalog = parsed.modules || []
+          root.warningRules = parsed.alertRules || ({})
         } catch (error) {}
       }
     }
@@ -820,9 +910,13 @@ Panel {
         try {
           var parsed = JSON.parse(String(text))
           root.metrics = parsed
-          var cpu = root.cpuHistory.slice(-29)
-          cpu.push(Number(parsed.cpu_percent || 0))
-          root.cpuHistory = cpu
+          // The bar shows the same reading, so it needs no Python call of its own.
+          if (root.hostWidget) root.hostWidget.metrics = parsed
+          if (typeof parsed.cpu_percent === "number") {
+            var cpu = root.cpuHistory.slice(-29)
+            cpu.push(parsed.cpu_percent)
+            root.cpuHistory = cpu
+          }
           var mem = root.memHistory.slice(-29)
           mem.push(Number(parsed.memory && parsed.memory.percent ? parsed.memory.percent : 0))
           root.memHistory = mem
@@ -847,6 +941,23 @@ Panel {
   Process { id: toggleProc; onExited: root.refresh() }
   Process { id: actionProc; onExited: root.refreshModule() }
   Process {
+    id: alertProc
+    stdout: StdioCollector { id: alertOutput }
+    onExited: function(code) {
+      try {
+        var result = JSON.parse(String(alertOutput.text))
+        if (code !== 0 || !result.alerts || !result.thresholds) throw new Error(result.error)
+        root.stateData = result
+        if (command[3] === "thresholds" && command[4] === root.thresholdKind) root.thresholdKind = ""
+        root.warningNotice = ""
+        metricsProc.running = true
+        if (root.hostWidget) root.hostWidget.refreshMetrics()
+      } catch (error) {
+        root.warningNotice = "Could not save warning settings"
+      }
+    }
+  }
+  Process {
     id: dnsProc
     stdout: StdioCollector {
       onStreamFinished: {
@@ -860,43 +971,106 @@ Panel {
     stdout: StdioCollector { onStreamFinished: root.applyIdentityOutput(String(text)) }
     onExited: root.reloadNetworkIfVisible()
   }
-  // Wi-Fi connect/disconnect/radio/scan/band through Omarchy's own CLI. The
-  // passphrase goes over stdin so it never shows up in the process list.
+  Process {
+    id: networkDetailsProc
+    command: ["/usr/bin/python3", root.corePath, "data", "network-details"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        try { root.networkDetails = JSON.parse(String(text)) } catch (error) {}
+      }
+    }
+  }
+  Process {
+    id: wifiStatusProc
+    property bool discard: false
+    command: ["timeout", "3s", "omarchy-network-wifi", "--json", "status"]
+    stdout: StdioCollector { id: wifiStatusOutput }
+    onExited: function(code) {
+      if (discard) {
+        root.refreshWifiStatus()
+        return
+      }
+      try {
+        if (code !== 0) throw new Error()
+        root.applyWifiStatus(JSON.parse(String(wifiStatusOutput.text)))
+      } catch (error) {
+        if (root.wifiStatus === null) root.wifiStatus = ({})
+      }
+    }
+  }
+  Process {
+    id: wifiNetworksProc
+    readonly property bool scanRequest: command[4] === "scan"
+    readonly property bool scanning: running && scanRequest
+    property bool scanFailed: false
+    stdout: StdioCollector { id: wifiNetworksOutput }
+    onExited: function(code) {
+      var wifi = root.wifiStatus || ({})
+      if (wifi.radio !== "on") return
+      if (wifi.device !== command[command.length - 1]) {
+        root.readWifiNetworks(false)
+        return
+      }
+      try {
+        if (code !== 0) throw new Error()
+        var networks = JSON.parse(String(wifiNetworksOutput.text))
+        if (!Array.isArray(networks)) throw new Error()
+        if (JSON.stringify(networks) !== JSON.stringify(root.wifiNetworks)) root.wifiNetworks = networks
+      } catch (error) {
+        if (scanRequest) scanFailed = true
+      }
+      if (root.wifiScanPending || (!scanRequest && Date.now() - root.lastWifiScan >= 30000))
+        root.readWifiNetworks(true)
+    }
+  }
+  // Connection and radio actions stay independent of the Wi-Fi scan.
+  // Keep passphrases on stdin so they never show up in the process list.
   Process {
     id: wifiProc
     stdinEnabled: true
-    property string pendingAction: ""
-    property string pendingSsid: ""
     property string secret: ""
-    property bool sendSecret: false
+    readonly property string joinTarget: running && command[2] === "connect" ? command[command.length - 1] : ""
+    stdout: StdioCollector { id: wifiOutput }
     stderr: StdioCollector { id: wifiErr; waitForEnd: true }
     onStarted: {
-      if (sendSecret) write(secret + "\n")
+      if (secret !== "") write(secret + "\n")
       secret = ""
-      sendSecret = false
     }
     onExited: function(code) {
       var err = String(wifiErr.text || "").trim()
-      var action = wifiProc.pendingAction
-      var ssid = wifiProc.pendingSsid
-      wifiProc.pendingAction = ""
-      wifiProc.pendingSsid = ""
+      var action = command[2]
+      var statusReceived = false
       if (code === 0) {
         root.wifiNotice = ""
         if (action === "connect") root.wifiPrompt = ""
-      } else if (action === "connect" && /secrets were required|password/i.test(err)) {
+        // Band changes return band metadata. Other actions return link status.
+        if (action !== "band") {
+          try {
+            var status = JSON.parse(String(wifiOutput.text))
+            root.applyWifiStatus(status)
+            statusReceived = true
+          } catch (error) {}
+        }
+        root.readWifiNetworks(false)
+      } else if (action === "connect"
+          && /secrets were required, but not provided|requires credentials \(pass --password-stdin or --identity\)/i.test(err)) {
+        var ssid = command[command.length - 1]
         root.wifiPrompt = ssid
         root.wifiNotice = "Password needed for " + ssid
       } else {
         root.wifiNotice = err === "" ? "Wi-Fi change failed" : err.split("\n").pop()
       }
-      root.reloadNetworkIfVisible()
+      if (!statusReceived) root.refreshWifiStatus()
+      if (root.wifiScanPending) root.readWifiNetworks(true)
+      if (root.networkVisible) networkDetailsProc.running = true
     }
   }
   // The action can outlive the view (a polkit prompt is slow): load the fresh
   // state only if the Network list is still the page on screen.
   function reloadNetworkIfVisible() {
-    if (root.activeModule === "" && root.activeTab === 1) root.loadModule("network")
+    if (!root.networkVisible) return
+    networkDetailsProc.running = true
+    root.refreshWifiStatus()
   }
   Process {
     id: searchProc
@@ -913,18 +1087,30 @@ Panel {
     searchProc.running = true
   }
 
-  Timer { interval: 3000; repeat: true; running: root.opened; onTriggered: metricsProc.running = true }
-  Timer { interval: 5000; repeat: true; running: root.opened && root.activeModule !== ""; onTriggered: root.refreshModule() }
+  // A metrics read costs about a third of a second of CPU, and the module
+  // refresh re-runs Python, so both run on a slow beat. Open, tab switch and
+  // any action still refresh at once.
+  Timer { interval: 10000; repeat: true; running: root.opened; onTriggered: metricsProc.running = true }
+  Timer { interval: 20000; repeat: true; running: root.opened && root.activeModule !== ""; onTriggered: root.refreshModule() }
+  Timer { interval: 10000; repeat: true; running: root.networkVisible; onTriggered: root.refreshWifiStatus() }
   // Streams start and stop on their own; the mixer tab must follow them, or it
   // shows the list from whenever the tab was opened.
   Timer {
-    interval: 3000
+    interval: 6000
     repeat: true
     running: root.opened && root.activeModule === "" && root.tabs[root.activeTab] && root.tabs[root.activeTab].id === "audio"
     onTriggered: if (!dataProc.running) root.loadModule("audio")
   }
 
   onOpenedChanged: if (root.opened) root.refresh()
+  onNetworkVisibleChanged: {
+    if (!root.networkVisible) {
+      root.wifiScanPending = false
+      return
+    }
+    root.refreshWifiStatus()
+    root.readWifiNetworks(false)
+  }
 
   // ---------------------------------------------------------------- widgets
   component VsSwitch: Item {
@@ -1108,6 +1294,9 @@ Panel {
       : root.cardFill
     border.width: card.row.kind === "header" ? 0 : 1
     border.color: root.cardBorder
+    // Cache the card as a texture: scrolling a long list then moves pixels
+    // instead of repainting every row, which is what made the lists drag.
+    layer.enabled: true
 
     function trigger() {
       if (card.row.kind === "header") return
@@ -1130,7 +1319,7 @@ Panel {
     MouseArea {
       id: rowMouse
       anchors.fill: parent
-      enabled: card.row.kind !== "header"
+      enabled: card.row.kind !== "header" && (card.row.act !== "warning-switch" || !alertProc.running)
       hoverEnabled: true
       cursorShape: card.row.kind === "header" ? Qt.ArrowCursor : Qt.PointingHandCursor
       onClicked: card.trigger()
@@ -1162,16 +1351,20 @@ Panel {
         Text {
           width: parent.width
           text: card.row.title || ""
+          // Plain text skips Qt's rich-text layout, which is slow on a long list.
+          textFormat: Text.PlainText
           color: root.ink
           font.family: root.uiFont
           font.pixelSize: Style.font.body
           font.weight: Font.DemiBold
-          elide: Text.ElideRight
+          wrapMode: card.row.kind === "warning" ? Text.Wrap : Text.NoWrap
+          elide: wrapMode === Text.NoWrap ? Text.ElideRight : Text.ElideNone
         }
         Text {
           width: parent.width
           visible: (card.row.caption || "") !== ""
           text: card.row.caption || ""
+          textFormat: Text.PlainText
           color: root.dim
           font.family: root.uiFont
           font.pixelSize: Style.font.bodySmall
@@ -1184,7 +1377,8 @@ Panel {
       Item {
         id: tail
         width: tailRow.implicitWidth
-        height: body.height
+        height: tailRow.implicitHeight
+        anchors.verticalCenter: parent.verticalCenter
         Row {
           id: tailRow
           anchors.verticalCenter: parent.verticalCenter
@@ -1206,6 +1400,7 @@ Panel {
           VsSwitch {
             visible: card.row.kind === "switch" || card.row.kind === "toggle"
             checked: card.row.checked === true
+            opacity: card.row.act === "warning-switch" && alertProc.running ? 0.5 : 1
           }
           Text {
             visible: card.row.kind === "select" && card.row.checked === true
@@ -1253,6 +1448,22 @@ Panel {
     }
   }
 
+  // One scroll area for the panel lists: same clip, height and scrollbar, and
+  // it reports the height it takes so the card can size itself.
+  component ScrollList: Flickable {
+    id: view
+    property Item body: null
+    property real maxHeight: Style.space(380)
+    width: parent ? parent.width : 0
+    height: body ? Math.min(body.implicitHeight, maxHeight) : 0
+    implicitHeight: height
+    contentWidth: width
+    contentHeight: body ? body.implicitHeight : 0
+    clip: true
+    boundsBehavior: Flickable.StopAtBounds
+    ScrollBar.vertical: ScrollBar { active: view.contentHeight > view.height }
+  }
+
   // ---------------------------------------------------------------- panel
   KeyboardPanel {
     id: panel
@@ -1269,9 +1480,7 @@ Panel {
       id: keys
       anchors.fill: parent
       implicitHeight: column.implicitHeight
-      // While the password field is up, the panel must not treat typing as
-      // navigation, even before focus lands.
-      blocked: commandField.activeFocus || root.wifiPrompt !== ""
+      blocked: commandField.activeFocus || root.wifiPrompt !== "" || thresholdField.activeFocus
       onCloseRequested: root.activeModule !== "" ? root.closeModule() : root.close()
       onMoveRequested: function(dx, dy) {
         if (dy !== 0) root.moveSelection(dy)
@@ -1419,6 +1628,43 @@ Panel {
             spacing: Style.space(9)
 
             Text {
+              visible: warningRepeater.count > 0
+              text: "WARNINGS"
+              color: root.dim
+              font.family: root.uiFont
+              font.pixelSize: Style.font.caption
+              font.weight: Font.DemiBold
+              font.letterSpacing: 0.8
+            }
+            ScrollList {
+              id: warningScroll
+              visible: warningRepeater.count > 0
+              maxHeight: Style.space(130)
+              body: warningColumn
+
+              Connections {
+                target: root
+                function onSelectedIndexChanged() {
+                  if (root.activeModule === "" && root.activeTab === 0)
+                    root.revealRow(warningScroll, warningRepeater.itemAt(root.selectedIndex))
+                }
+              }
+              Column {
+                id: warningColumn
+                width: warningScroll.width - Style.space(8)
+                spacing: Style.space(6)
+                Repeater {
+                  id: warningRepeater
+                  model: root.warningRows()
+                  delegate: RowCard {
+                    row: modelData
+                    rowIndex: index
+                  }
+                }
+              }
+            }
+
+            Text {
               text: "SUMMARY"
               color: root.dim
               font.family: root.uiFont
@@ -1431,8 +1677,8 @@ Panel {
               spacing: Style.space(6)
               StatTile {
                 width: (parent.width - Style.space(12)) / 3
-                label: "CPU"
-                glyph: "󰓅"
+                label: "Temp"
+                glyph: "󰈸"
                 value: root.metrics.temperature && root.metrics.temperature.current !== null ? Math.round(root.metrics.temperature.current) + " °C" : "—"
               }
               StatTile {
@@ -1583,14 +1829,9 @@ Panel {
               Keys.onEscapePressed: root.closeWifiPrompt()
             }
           }
-          Flickable {
+          ScrollList {
             id: listScroll
-            width: parent.width
-            height: Math.min(listColumn.implicitHeight, Style.space(380))
-            contentWidth: width
-            contentHeight: listColumn.implicitHeight
-            clip: true
-            boundsBehavior: Flickable.StopAtBounds
+            body: listColumn
 
             // PanelKeyCatcher owns Up/Down, so the cursor can walk past the
             // fold unless the scroll follows it.
@@ -1623,120 +1864,180 @@ Panel {
         }
 
         // ---- Controls: category headers with counts ----
-        Column {
+        // The controls list is long enough to run past the card, so it needs
+        // the same scroll area as the other tabs.
+        ScrollList {
+          id: controlScroll
           visible: root.activeModule === "" && root.activeTab === 5
-          width: parent.width
-          spacing: Style.space(8)
+          body: controlColumn
 
-          Repeater {
-            model: root.controlGroups
-            delegate: Column {
-              id: groupColumn
-              required property var modelData
-              required property int index
-              width: parent.width
-              spacing: Style.space(6)
+          Column {
+            id: controlColumn
+            width: parent.width
+            spacing: Style.space(8)
 
-              property int startIndex: {
-                var n = 0
-                for (var i = 0; i < groupColumn.index; i++) n += root.controlGroups[i].ids.length
-                return n
-              }
-              property int enabledCount: {
-                var n = 0
-                for (var i = 0; i < groupColumn.modelData.ids.length; i++)
-                  if (root.moduleEnabled(groupColumn.modelData.ids[i])) n++
-                return n
-              }
-              property bool isCollapsed: root.collapsedGroups[groupColumn.modelData.title] === true
-
-              Row {
-                id: groupHeader
-                width: parent.width
-                height: Style.space(16)
-                spacing: Style.space(6)
-                TapHandler { onTapped: root.toggleGroup(groupColumn.modelData.title) }
-                HoverHandler { cursorShape: Qt.PointingHandCursor }
-                Text {
-                  text: "›"
-                  color: root.faint
-                  font.family: root.uiFont
-                  font.pixelSize: Style.font.caption
-                  rotation: groupColumn.isCollapsed ? 0 : 90
-                  anchors.verticalCenter: parent.verticalCenter
-                }
-                Text {
-                  text: groupColumn.modelData.title
-                  color: root.dim
-                  font.family: root.uiFont
-                  font.pixelSize: Style.font.caption
-                  font.weight: Font.DemiBold
-                  font.letterSpacing: 0.8
-                  anchors.verticalCenter: parent.verticalCenter
-                }
-                Item { width: parent.width - Style.space(70) - countText.width; height: 1 }
-                Text {
-                  id: countText
-                  text: groupColumn.enabledCount + "/" + groupColumn.modelData.ids.length
-                  color: groupColumn.enabledCount > 0 ? root.blue : root.dim
-                  font.family: root.uiFont
-                  font.pixelSize: Style.font.caption
-                  font.weight: Font.DemiBold
-                  anchors.verticalCenter: parent.verticalCenter
-                }
-              }
-
-              Column {
+            Repeater {
+              model: root.controlGroups
+              delegate: Column {
+                id: groupColumn
+                required property var modelData
+                required property int index
                 width: parent.width
                 spacing: Style.space(6)
-                visible: !groupColumn.isCollapsed
 
-                Repeater {
-                  model: groupColumn.modelData.ids
-                  delegate: RowCard {
-                    required property var modelData
-                    required property int index
-                    row: ({
-                      glyph: root.glyphFor(modelData),
-                      title: root.moduleName(modelData),
-                      caption: root.moduleCaption(modelData),
-                      kind: "switch",
-                      checked: root.moduleEnabled(modelData),
-                      module: modelData
-                    })
-                    rowIndex: groupColumn.startIndex + index
+                property int startIndex: {
+                  var n = 0
+                  for (var i = 0; i < groupColumn.index; i++) n += root.controlGroups[i].ids.length
+                  return n
+                }
+                property int enabledCount: {
+                  var n = 0
+                  for (var i = 0; i < groupColumn.modelData.ids.length; i++)
+                    if (root.moduleEnabled(groupColumn.modelData.ids[i])) n++
+                  return n
+                }
+                property bool isCollapsed: root.collapsedGroups[groupColumn.modelData.title] === true
+
+                Row {
+                  id: groupHeader
+                  width: parent.width
+                  height: Style.space(16)
+                  spacing: Style.space(6)
+                  TapHandler { onTapped: root.toggleGroup(groupColumn.modelData.title) }
+                  HoverHandler { cursorShape: Qt.PointingHandCursor }
+                  Text {
+                    text: "›"
+                    color: root.faint
+                    font.family: root.uiFont
+                    font.pixelSize: Style.font.caption
+                    rotation: groupColumn.isCollapsed ? 0 : 90
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+                  Text {
+                    text: groupColumn.modelData.title
+                    color: root.dim
+                    font.family: root.uiFont
+                    font.pixelSize: Style.font.caption
+                    font.weight: Font.DemiBold
+                    font.letterSpacing: 0.8
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+                  Item { width: parent.width - Style.space(70) - countText.width; height: 1 }
+                  Text {
+                    id: countText
+                    text: groupColumn.enabledCount + "/" + groupColumn.modelData.ids.length
+                    color: groupColumn.enabledCount > 0 ? root.blue : root.dim
+                    font.family: root.uiFont
+                    font.pixelSize: Style.font.caption
+                    font.weight: Font.DemiBold
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+                }
+
+                Column {
+                  width: parent.width
+                  spacing: Style.space(6)
+                  visible: !groupColumn.isCollapsed
+
+                  Repeater {
+                    model: groupColumn.modelData.ids
+                    delegate: RowCard {
+                      required property var modelData
+                      required property int index
+                      row: ({
+                        glyph: root.glyphFor(modelData),
+                        title: root.moduleName(modelData),
+                        caption: root.moduleCaption(modelData),
+                        kind: "switch",
+                        checked: root.moduleEnabled(modelData),
+                        module: modelData
+                      })
+                      rowIndex: groupColumn.startIndex + index
+                    }
                   }
                 }
               }
             }
           }
-        }
 
+        }
         // ---- drill-down ----
         Column {
           visible: root.activeModule !== ""
           width: parent.width
           spacing: Style.space(6)
-          Flickable {
-            id: detailScroll
+          Text {
+            visible: root.activeModule === "settings" && root.warningNotice !== ""
             width: parent.width
-            height: Math.min(detailColumn.implicitHeight, Style.space(380))
-            contentWidth: width
-            contentHeight: detailColumn.implicitHeight
-            clip: true
-            boundsBehavior: Flickable.StopAtBounds
+            text: root.warningNotice
+            color: root.ink
+            font.family: root.uiFont
+            font.pixelSize: Style.font.bodySmall
+            wrapMode: Text.Wrap
+          }
+          Column {
+            visible: root.activeModule === "settings" && root.editedWarning !== null
+            width: parent.width
+            spacing: Style.space(6)
+            Text {
+              text: root.editedWarning ? root.editedWarning.label + " threshold (" + root.editedWarning.unit + ")" : ""
+              color: root.ink
+              font.family: root.uiFont
+              font.pixelSize: Style.font.body
+            }
+            Row {
+              width: parent.width
+              spacing: Style.space(6)
+              TextField {
+                id: thresholdField
+                width: parent.width - thresholdSave.width - parent.spacing
+                readonly property var rule: root.editedWarning
+                readonly property var savedValue: rule ? root.stateData.thresholds[root.thresholdKind] : ""
+                text: String(savedValue)
+                Accessible.name: root.editedWarning ? root.editedWarning.label + " threshold" : ""
+                validator: DoubleValidator {
+                  bottom: 0
+                  top: root.editedWarning ? root.editedWarning.maximum : 100
+                  notation: DoubleValidator.StandardNotation
+                  locale: "C"
+                }
+                onRuleChanged: if (rule) {
+                  text = String(root.stateData.thresholds[root.thresholdKind])
+                  if (activeFocus) selectAll()
+                }
+                onVisibleChanged: {
+                  if (visible) {
+                    forceActiveFocus()
+                    selectAll()
+                  } else {
+                    keys.forceActiveFocus()
+                  }
+                }
+                onAccepted: if (thresholdSave.enabled) thresholdSave.clicked()
+                Keys.onEscapePressed: root.thresholdKind = ""
+              }
+              Button {
+                id: thresholdSave
+                text: "Save"
+                enabled: root.editedWarning !== null && !alertProc.running
+                  && thresholdField.acceptableInput && Number(thresholdField.text) !== thresholdField.savedValue
+                onClicked: root.saveWarningSetting("thresholds", root.thresholdKind, thresholdField.text)
+              }
+            }
+          }
+          ScrollList {
+            id: detailScroll
+            maxHeight: Style.space(root.editedWarning ? 315 : 380)
+            body: detailColumn
 
             Connections {
               target: root
-              function onSelectedIndexChanged() { detailScroll.reveal() }
+              function onSelectedIndexChanged() { Qt.callLater(detailScroll.reveal) }
               function onActiveModuleChanged() { detailScroll.contentY = 0 }
             }
             function reveal() {
-              var rowH = Style.space(58)
-              var y = root.selectedIndex * rowH
-              if (y < contentY) contentY = y
-              else if (y + rowH > contentY + height)
-                contentY = Math.max(0, Math.min(contentHeight - height, y + rowH - height))
+              detailColumn.forceLayout()
+              root.revealRow(detailScroll, detailRepeater.itemAt(root.selectedIndex))
             }
 
             Column {
@@ -1744,7 +2045,8 @@ Panel {
               width: parent.width
               spacing: Style.space(6)
               Repeater {
-                model: root.rows()
+                id: detailRepeater
+                model: root.activeModule === "" ? [] : root.rows()
                 delegate: RowCard {
                   row: modelData
                   rowIndex: index
