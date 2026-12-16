@@ -4,17 +4,23 @@
   "api": "https://api.github.com/repos/vorssaint/vorssaint-utils",
   "pinned": {
     "version": "v3.4.6",
-    "commit": "e0dd1fcd05a8b65a19f5d584d6d3e986ac9b633a",
+    "commit": "72f0b57494a87af5ddb699ee44ff2af1a16697eb",
     "released": "2026-12-06T03:06:00Z",
-    "mirrored": "2026-12-12",
+    "mirrored": "2026-12-16",
     "reviewed": [
-      "941d734 feat(menu-bar): optionally open a metric's details from the combined item",
-      "d2b3333 fix(notch): avoid fullscreen jitter while dragging files over Dynamic Island",
-      "19be2c5 fix(notch): keep the island's clicks beside menu bar items at the camera",
-      "95c4d6b fix(menu-panel): close on a click away while Quick Toggles shows",
-      "1f878d5..e0dd1fc reviewed 23 upstream commits after e8ed184; no changes to mirrored panel or network code"
+      "feat(clipboard): paste a history item as plain text (#4471)",
+      "feat(captures): copy screenshots from recent captures (#4952)",
+      "feat(localization): add dutch, catalan and czech",
+      "9f3605a..72f0b57 reviewed 178 upstream commits after e0dd1fc; the mirrored MenuPanel layout, Theme and section files did not change",
+      "MenuPanelView changes are Keep Awake status text and new translations; BrightnessSection, MixerSection, PanelRecentCapturesView and PanelUninstallerView changes are AppKit visibility, scroll clipping and island layout"
     ],
     "notPorted": [
+      "Plain-text paste in clipboard history: uses macOS pasteboard modifier keys",
+      "Recent captures, recorder quality, island mixer and notch changes: macOS screen capture and Dynamic Island features",
+      "Finder, Shelf, Scratchpad, Super key, Dock preview, OCR, App Switcher and auto-quit changes: macOS apps and system APIs",
+      "Dutch, Catalan and Czech UI strings: Vantage uses English labels only",
+      "Monitor speaker row visibility and mixer editor fixes: AppKit view tracking",
+      "Uninstaller scan host tracking: macOS app bundle scanning",
       "Dynamic Island and notch click handling: macOS only, no Omarchy equivalent",
       "menuBarReadingClicks setting: the Vantage bar widget already opens the panel on click",
       "Switcher exclusive fullscreen fix: macOS only",
