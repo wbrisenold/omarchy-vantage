@@ -2,7 +2,6 @@
 """Local state and telemetry service for the Vantage Omarchy suite."""
 from __future__ import annotations
 
-import errno
 import fcntl
 import json
 import math
@@ -20,9 +19,6 @@ from hashlib import sha256
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-HOME = os.path.expanduser("~")
-CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
-CONFIG_DIRS = [d for d in (os.environ.get("XDG_CONFIG_DIRS") or "/etc/xdg").split(":") if d]
 STATE = Path.home() / ".local/state/omarchy/vantage/state.json"
 UPSTREAM_CACHE = STATE.parent / "upstream-check.json"
 UPSTREAM_PIN = Path(__file__).resolve().parent / "upstream.json"
@@ -58,8 +54,6 @@ MODULES = [
     {"id": "ports", "name": "Port manager", "category": "Tools", "description": "Listening ports and the processes that hold them"},
     {"id": "apps", "name": "Quit apps", "category": "Windows", "description": "Open apps, quit one or all"},
     {"id": "input", "name": "Mouse and keyboard", "category": "Hardware", "description": "Pointer acceleration and natural scroll"},
-    {"id": "startup", "name": "Startup applications", "category": "Tools", "description": "Switch login apps on or off: XDG autostart and Hyprland lines"},
-    {"id": "plugins", "name": "Plugins", "category": "Tools", "description": "Enable, disable and remove Omarchy shell plugins"},
 ]
 
 
@@ -813,342 +807,6 @@ def input_state() -> dict:
     return {"accel": value(profile) != "flat", "natural": value(natural) == "true", "available": True}
 
 
-# Startup applications, ported 1:1 from kayra.autostart (MIT, kayracihanbaskan/omarchy-autostart).
-# XDG entries live in /etc/xdg/autostart and ~/.config/autostart; Hyprland
-# lines are o.launch_on_start / o.exec_on_start / hl.exec_cmd in
-# ~/.config/hypr/autostart.lua. Writes are atomic and guarded by a lock.
-USER_AUTOSTART = os.path.join(CONFIG_HOME, "autostart")
-HYPR_AUTOSTART = os.path.join(CONFIG_HOME, "hypr", "autostart.lua")
-DESKTOPS = {d.lower() for d in (os.environ.get("XDG_CURRENT_DESKTOP") or "Hyprland").split(":") if d}
-DESKTOP_NAME = re.compile(r"^[A-Za-z0-9._@+-]+\.desktop$")
-OFF_MARKER = "-- off: "
-HYPR_LINE = re.compile(r"^(\s*)((?:o\.(?:launch_on_start|exec_on_start)|hl\.exec_cmd)\((.+)\))\s*$")
-AUTOSTART_MAX_TEXT = 300
-AUTOSTART_MAX_FILE_BYTES = 256 * 1024
-AUTOSTART_MAX_DIR_ENTRIES = 512
-AUTOSTART_WRITE_ATTEMPTS = 3
-
-
-class AutostartConflict(Exception):
-    """The file changed between reading it and writing it back."""
-
-
-def read_autostart_text(path):
-    """Read a regular file of bounded size as text; raises OSError or ValueError."""
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise ValueError("%s is not a regular file" % path)
-        if info.st_size > AUTOSTART_MAX_FILE_BYTES:
-            raise ValueError("%s is too large" % path)
-        data = os.read(fd, AUTOSTART_MAX_FILE_BYTES + 1)
-    finally:
-        os.close(fd)
-    if len(data) > AUTOSTART_MAX_FILE_BYTES:
-        raise ValueError("%s is too large" % path)
-    return data.decode("utf-8", errors="replace")
-
-
-def read_autostart_optional(path):
-    try:
-        return read_autostart_text(path)
-    except FileNotFoundError:
-        return None
-
-
-def autostart_listdir(directory):
-    try:
-        names = sorted(os.listdir(directory))
-    except OSError:
-        return []
-    return names[:AUTOSTART_MAX_DIR_ENTRIES]
-
-
-def autostart_clip(text):
-    text = str(text or "").replace("\n", " ").strip()
-    return text if len(text) <= AUTOSTART_MAX_TEXT else text[: AUTOSTART_MAX_TEXT - 1] + "…"
-
-
-def read_desktop_entry(path):
-    try:
-        lines = read_autostart_text(path).splitlines()
-    except (OSError, ValueError):
-        return None
-    keys = {}
-    in_entry = False
-    for line in lines:
-        stripped = line.strip()
-        if stripped.startswith("["):
-            in_entry = stripped == "[Desktop Entry]"
-            continue
-        if not in_entry or not stripped or stripped.startswith("#") or "=" not in stripped:
-            continue
-        key, value = stripped.split("=", 1)
-        keys.setdefault(key.strip(), value.strip())
-    return keys
-
-
-def autostart_is_true(value):
-    return str(value or "").strip().lower() == "true"
-
-
-def autostart_desktop_list(value):
-    return {d.strip().lower() for d in str(value or "").split(";") if d.strip()}
-
-
-def autostart_localized_name(keys):
-    lang = (os.environ.get("LC_MESSAGES") or os.environ.get("LANG") or "").split(".")[0]
-    for candidate in (lang, lang.split("_")[0]):
-        if candidate and keys.get("Name[%s]" % candidate):
-            return keys["Name[%s]" % candidate]
-    return keys.get("Name", "")
-
-
-def autostart_applies_here(keys):
-    only = autostart_desktop_list(keys.get("OnlyShowIn"))
-    if only and not (only & DESKTOPS):
-        return False
-    if autostart_desktop_list(keys.get("NotShowIn")) & DESKTOPS:
-        return False
-    try_exec = keys.get("TryExec")
-    if try_exec and not (shutil.which(try_exec) or os.access(try_exec, os.X_OK)):
-        return False
-    return keys.get("Type", "Application") == "Application"
-
-
-def autostart_system_sources():
-    found = {}
-    for directory in reversed(CONFIG_DIRS):
-        base = os.path.join(directory, "autostart")
-        for name in autostart_listdir(base):
-            if DESKTOP_NAME.match(name):
-                found[name] = os.path.join(base, name)
-    return found
-
-
-def autostart_user_sources():
-    found = {}
-    for name in autostart_listdir(USER_AUTOSTART):
-        if DESKTOP_NAME.match(name):
-            found[name] = os.path.join(USER_AUTOSTART, name)
-    return found
-
-
-def autostart_xdg_entry(name):
-    system = autostart_system_sources().get(name)
-    user = autostart_user_sources().get(name)
-    system_keys = read_desktop_entry(system) if system else None
-    user_keys = read_desktop_entry(user) if user else None
-    keys = dict(system_keys or {})
-    keys.update(user_keys or {})
-    if not keys:
-        return None, None
-    base = user if user_keys and user_keys.get("Exec") else (system or user)
-    return keys, base
-
-
-def autostart_xdg_names():
-    return sorted(set(autostart_system_sources()) | set(autostart_user_sources()))
-
-
-def list_xdg():
-    entries = []
-    for name in autostart_xdg_names():
-        keys, _ = autostart_xdg_entry(name)
-        if not keys or not autostart_applies_here(keys):
-            continue
-        enabled = not autostart_is_true(keys.get("Hidden")) and keys.get("X-GNOME-Autostart-enabled", "true").lower() != "false"
-        entries.append({
-            "id": "xdg:" + name,
-            "source": "xdg",
-            "name": autostart_clip(autostart_localized_name(keys) or name[: -len(".desktop")]),
-            "command": autostart_clip(keys.get("Exec", "")),
-            "enabled": enabled,
-        })
-    return entries
-
-
-def hypr_lines():
-    try:
-        return read_autostart_text(HYPR_AUTOSTART).split("\n")
-    except (OSError, ValueError):
-        return []
-
-
-def parse_hypr_line(line):
-    enabled = True
-    body = line
-    stripped = line.lstrip()
-    if stripped.startswith(OFF_MARKER):
-        enabled = False
-        body = line[: len(line) - len(stripped)] + stripped[len(OFF_MARKER):]
-    match = HYPR_LINE.match(body)
-    if not match:
-        return None
-    return match.group(2), match.group(3), enabled
-
-
-def hypr_display_name(argument):
-    quoted = re.match(r"""^\s*(["'])(.*?)\1""", argument)
-    command = quoted.group(2) if quoted else argument
-    first = command.split()[0] if command.split() else command
-    return os.path.basename(first) or command
-
-
-def list_hypr():
-    entries = []
-    for line in hypr_lines():
-        parsed = parse_hypr_line(line)
-        if not parsed:
-            continue
-        call, argument, enabled = parsed
-        entries.append({
-            "id": "hypr:" + call,
-            "source": "hypr",
-            "name": autostart_clip(hypr_display_name(argument)),
-            "command": autostart_clip(call),
-            "enabled": enabled,
-        })
-    return entries
-
-
-def autostart_lock():
-    runtime = os.environ.get("XDG_RUNTIME_DIR") or CONFIG_HOME
-    fd = os.open(os.path.join(runtime, "ken.vantage.autostart.lock"), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
-    fcntl.flock(fd, fcntl.LOCK_EX)
-    return fd
-
-
-def autostart_write_atomic(path, text, expected):
-    directory = os.path.dirname(path)
-    os.makedirs(directory, exist_ok=True)
-    mode = os.stat(path).st_mode & 0o777 if os.path.exists(path) else 0o644
-    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".autostart-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        os.chmod(tmp, mode)
-        if read_autostart_optional(path) != expected:
-            raise AutostartConflict()
-        os.replace(tmp, path)
-    except BaseException:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-        raise
-
-
-def autostart_update_file(path, change):
-    for _ in range(AUTOSTART_WRITE_ATTEMPTS):
-        current = read_autostart_optional(path)
-        try:
-            autostart_write_atomic(path, change(current), current)
-            return
-        except AutostartConflict:
-            continue
-    raise OSError(errno.EAGAIN, "%s keeps changing; try again" % path)
-
-
-def autostart_set_desktop_key(text, key, value):
-    lines = text.split("\n")
-    start = None
-    end = len(lines)
-    for index, line in enumerate(lines):
-        stripped = line.strip()
-        if stripped.startswith("["):
-            if start is not None:
-                end = index
-                break
-            if stripped == "[Desktop Entry]":
-                start = index
-    if start is None:
-        return "[Desktop Entry]\n%s=%s\n" % (key, value) + text
-    for index in range(start + 1, end):
-        if re.match(r"^\s*%s\s*=" % re.escape(key), lines[index]):
-            lines[index] = "%s=%s" % (key, value)
-            return "\n".join(lines)
-    lines.insert(start + 1, "%s=%s" % (key, value))
-    return "\n".join(lines)
-
-
-def set_xdg(name, enabled):
-    if not DESKTOP_NAME.match(name):
-        raise ValueError("bad entry name")
-    target = os.path.join(USER_AUTOSTART, name)
-
-    def change(_current):
-        _, source = autostart_xdg_entry(name)
-        if not source:
-            raise ValueError("no such entry")
-        text = read_autostart_text(source)
-        text = autostart_set_desktop_key(text, "Hidden", "false" if enabled else "true")
-        if enabled and "X-GNOME-Autostart-enabled" in (read_desktop_entry(source) or {}):
-            text = autostart_set_desktop_key(text, "X-GNOME-Autostart-enabled", "true")
-        return text
-
-    autostart_update_file(target, change)
-
-
-def set_hypr(call, enabled):
-    def change(current):
-        lines = (current or "").split("\n")
-        for index, line in enumerate(lines):
-            parsed = parse_hypr_line(line)
-            if not parsed or parsed[0] != call:
-                continue
-            indent = line[: len(line) - len(line.lstrip())]
-            lines[index] = indent + ("" if enabled else OFF_MARKER) + call
-            return "\n".join(lines)
-        raise ValueError("no such entry")
-
-    autostart_update_file(HYPR_AUTOSTART, change)
-
-
-def plugins_data() -> dict:
-    """Installed Omarchy shell plugins, with their enabled state."""
-    if not shutil.which("omarchy"):
-        return {"items": [], "error": "omarchy command not found"}
-    try:
-        raw = subprocess.check_output(["omarchy", "plugin", "list", "--json"],
-                                      text=True, stderr=subprocess.DEVNULL, timeout=8)
-        parsed = json.loads(raw)
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
-        return {"items": [], "error": "Could not read plugins"}
-    items = []
-    for item in parsed if isinstance(parsed, list) else []:
-        if not isinstance(item, dict) or not item.get("id"):
-            continue
-        items.append({
-            "id": str(item.get("id")),
-            "name": str(item.get("name") or item.get("id")),
-            "enabled": item.get("enabled") is True,
-            "firstParty": item.get("firstParty") is True,
-            "canDisable": item.get("canDisable") is not False,
-            "kinds": [str(kind) for kind in (item.get("kinds") or [])],
-        })
-    items.sort(key=lambda item: (item["firstParty"], item["name"].lower(), item["id"]))
-    return {"items": items}
-
-
-def plugin_command(verb: str, plugin_id: str, *extra: str) -> dict:
-    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", plugin_id or "") or ".." in plugin_id:
-        return {"ok": False, "error": "bad plugin id"}
-    if verb == "remove" and plugin_id == "ken.vantage":
-        return {"ok": False, "error": "Vantage cannot remove itself"}
-    if not shutil.which("omarchy"):
-        return {"ok": False, "error": "omarchy command not found"}
-    try:
-        result = subprocess.run(["omarchy", "plugin", verb, plugin_id, *extra],
-                                capture_output=True, text=True, timeout=30, check=False)
-    except (OSError, subprocess.SubprocessError) as error:
-        return {"ok": False, "error": str(error)}
-    if result.returncode != 0:
-        lines = (result.stderr or result.stdout or "").strip().splitlines()
-        return {"ok": False, "error": lines[-1] if lines else "plugin command failed"}
-    return {"ok": True, "id": plugin_id, "operation": verb,
-            "message": (result.stdout or "").strip()}
-
-
 def strip_tracking(url: str) -> str:
     parts = urlsplit(url)
     if not parts.query:
@@ -1216,13 +874,6 @@ def module_data(module: str, state: dict) -> object:
         return apps_data()
     if module == "input":
         return input_state()
-    if module == "startup":
-        try:
-            return {"items": list_xdg() + list_hypr()}
-        except (OSError, ValueError) as error:
-            return {"items": [], "error": "Could not read startup applications: %s" % error}
-    if module == "plugins":
-        return plugins_data()
     if module == "quick-toggles":
         return {"toggles": [
             {"id": "idle", "label": "Keep awake", "value": state.get("quickToggles", {}).get("idle", "unknown")},
@@ -1606,28 +1257,6 @@ def perform_action(name: str, args: list[str]) -> dict:
         with edit_state() as state:
             state["shelf"] = []
         return {"ok": True}
-    elif name == "startup-set" and len(args) >= 2 and args[1] in {"on", "off"}:
-        source, _, key = args[0].partition(":")
-        enabled = args[1] == "on"
-        handled = autostart_lock()
-        try:
-            if source == "xdg":
-                set_xdg(key, enabled)
-            elif source == "hypr":
-                set_hypr(key, enabled)
-            else:
-                return {"ok": False, "error": "bad entry id"}
-        except (OSError, ValueError) as error:
-            return {"ok": False, "error": str(error)}
-        finally:
-            os.close(handled)
-        return {"ok": True, "items": list_xdg() + list_hypr()}
-    elif name == "plugin-enable" and args:
-        return plugin_command("enable", args[0])
-    elif name == "plugin-disable" and args:
-        return plugin_command("disable", args[0])
-    elif name == "plugin-remove" and args:
-        return plugin_command("remove", args[0], "--yes")
 
 
 def main() -> int:
