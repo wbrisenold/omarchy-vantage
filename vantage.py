@@ -83,6 +83,7 @@ def defaults() -> dict:
         "speedtest": {},
         "layout": {},
         "quickToggles": {"idle": "unknown", "nightlight": "unknown"},
+        "screentime": {"goalLog": [], "ignoredApps": "", "appAliases": ""},
     }
 
 
@@ -1166,16 +1167,31 @@ def shelf_revision(items: list) -> str:
 
 SCREENTIME_HISTORY = os.path.join(CONFIG_HOME, "omarchy", "screen-time", "history.json")
 SCREENTIME_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+SCREENTIME_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+SCREENTIME_GOAL_OPTIONS = [0, 4, 6, 8]
+SCREENTIME_GOAL_LOG_MAX = 500
+SCREENTIME_MIN_ACTIVE_MS = 60000
 SCREENTIME_WEB_APP_RE = re.compile(
     r"^((?:chrome|chromium|brave|msedge|vivaldi)-([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?))(__.*-(?:Default|Profile_[0-9]+))?$",
     re.I)
 SCREENTIME_DNS_RE = re.compile(r"^(?:[a-z][a-z0-9-]*\.){2,}[a-z0-9_-]+$", re.I)
 
 
+def screentime_round(value) -> int:
+    """JS Math.round for non-negative numbers (halves round up)."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        number = 0.0
+    if not math.isfinite(number):
+        return 0
+    return int(math.floor(number + 0.5))
+
+
 def screentime_fmt(ms) -> str:
     """Compact duration, ported from ax1g screen time Model.fmt."""
     try:
-        ms = max(0, int(round(float(ms or 0))))
+        ms = max(0, screentime_round(float(ms or 0)))
     except (TypeError, ValueError):
         ms = 0
     if ms <= 0:
@@ -1203,8 +1219,521 @@ def screentime_display_name(app) -> str:
     return (last[:1].lower() + last[1:].lower()) if last else text.lower()
 
 
-def screentime_data() -> dict:
-    """Read ~/.config/omarchy/screen-time/history.json and build the views."""
+def screentime_is_day_key(key) -> bool:
+    if not isinstance(key, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", key):
+        return False
+    try:
+        return datetime.strptime(key, "%Y-%m-%d").strftime("%Y-%m-%d") == key
+    except ValueError:
+        return False
+
+
+def screentime_day_date(key):
+    if not screentime_is_day_key(key):
+        return None
+    try:
+        return datetime.strptime(key, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def screentime_parse_ignored(value) -> list:
+    """Normalize the ignored-app pref (comma string or list), ported 1:1."""
+    raw = value if isinstance(value, list) else (str(value).split(",") if isinstance(value, str) else [])
+    out = []
+    for item in raw:
+        app = str(item or "").strip().lower()
+        if app and app not in out:
+            out.append(app)
+    return out
+
+
+def screentime_candidates(name) -> list:
+    out = []
+    for candidate in (str(name or "").strip().lower(), screentime_display_name(name).lower()):
+        if candidate and candidate not in out:
+            out.append(candidate)
+    return out
+
+
+def screentime_is_ignored(name, ignored) -> bool:
+    if not name or not ignored:
+        return False
+    candidates = screentime_candidates(name)
+    return any(candidate in ignored for candidate in candidates)
+
+
+def screentime_parse_aliases(value) -> dict:
+    out = {}
+    def put(key, target):
+        k = str("" if key is None else key).strip().lower()
+        v = str("" if target is None else target).strip()
+        if not k or not v or k == "__proto__":
+            return
+        out[k] = v
+    if isinstance(value, dict) and not isinstance(value, list):
+        for key, target in value.items():
+            put(key, target)
+        return out
+    if isinstance(value, str):
+        for pair in value.split(","):
+            if "=" not in pair:
+                continue
+            left, _, right = pair.partition("=")
+            put(left, right)
+    return out
+
+
+def screentime_alias_pairs(aliases: dict) -> list:
+    return [{"from": key, "to": target} for key, target in aliases.items()]
+
+
+def screentime_serialize_aliases(aliases: dict) -> str:
+    return ", ".join("%s=%s" % (key, target) for key, target in aliases.items() if key != "__proto__")
+
+
+def screentime_resolve_name(name, aliases):
+    """Apply the user alias map, then keep the name. Ported from Model.resolveAppName."""
+    if not name or not aliases:
+        return name
+    candidates = screentime_candidates(name)
+    for candidate in candidates:
+        if candidate in aliases:
+            return aliases[candidate]
+    for key, target in aliases.items():
+        if not key:
+            continue
+        for candidate in candidates:
+            if key in re.split(r"[^a-z0-9]+", candidate):
+                return target
+    return name
+
+
+def screentime_filtered_day(day, ignored, aliases) -> dict:
+    """Fold aliases and strip ignored apps, mirroring Model.refoldDay/filterIgnoredDay."""
+    apps = day.get("apps") if isinstance(day, dict) and isinstance(day.get("apps"), dict) else {}
+    folded = {}
+    for app, ms in apps.items():
+        try:
+            ms = int(ms or 0)
+        except (TypeError, ValueError):
+            ms = 0
+        if ms <= 0:
+            continue
+        key = str(screentime_resolve_name(str(app), aliases))
+        folded[key] = folded.get(key, 0) + ms
+    clean = {}
+    total = 0
+    for app, ms in folded.items():
+        if screentime_is_ignored(app, ignored):
+            continue
+        clean[app] = ms
+        total += ms
+    return {"total": total, "apps": clean}
+
+
+def screentime_parse_goal_hours(value) -> int:
+    try:
+        hours = int(math.floor(float(value)))
+    except (TypeError, ValueError):
+        return 0
+    return hours if 0 <= hours <= 24 else 0
+
+
+def screentime_parse_goal_log(value) -> list:
+    raw = value if isinstance(value, list) else []
+    by_day = {}
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        day = str(entry.get("day") or "")
+        try:
+            hours = int(math.floor(float(entry.get("hours"))))
+        except (TypeError, ValueError):
+            continue
+        if not screentime_is_day_key(day) or not 0 <= hours <= 24:
+            continue
+        by_day[day] = hours
+    return [{"day": day, "hours": by_day[day]} for day in sorted(by_day)]
+
+
+def screentime_goal_for_day(log, key) -> int:
+    """Goal hours in force on key: latest entry on or before it, else 0."""
+    target = str(key or "")
+    best = ""
+    hours = 0
+    for entry in log if isinstance(log, list) else []:
+        day = str(entry.get("day") or "")
+        if not screentime_is_day_key(day) or day > target:
+            continue
+        try:
+            value = int(math.floor(float(entry.get("hours"))))
+        except (TypeError, ValueError):
+            continue
+        if not 0 <= value <= 24:
+            continue
+        if day >= best:
+            best = day
+            hours = value
+    return hours
+
+
+def screentime_log_goal_change(log, today_key, hours) -> list:
+    value = screentime_parse_goal_hours(hours)
+    target = str(today_key) if screentime_is_day_key(today_key) else ""
+    clean = [entry for entry in screentime_parse_goal_log(log) if entry["day"] != target]
+    if target:
+        clean.append({"day": target, "hours": value})
+    clean.sort(key=lambda entry: entry["day"])
+    return clean[-SCREENTIME_GOAL_LOG_MAX:]
+
+
+def screentime_num_ms(value) -> int:
+    try:
+        number = float(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    return int(number) if math.isfinite(number) and number > 0 else 0
+
+
+def screentime_merge_year(days, months, years, year, today_key):
+    """Merge raw days, month lumps and archive for one year, like Model.mergeYear."""
+    y = int(year)
+    tk = str(today_key or "")
+    month_ms = [0] * 12
+    day_ms = {}
+
+    def add_day(key, ms):
+        k = str(key)
+        if tk and k > tk:
+            return
+        if not screentime_is_day_key(k):
+            return
+        parts = k.split("-")
+        if len(parts) != 3 or int(parts[0]) != y:
+            return
+        month = int(parts[1]) - 1
+        if month < 0 or month > 11:
+            return
+        value = screentime_num_ms(ms)
+        if value <= 0:
+            return
+        month_ms[month] += value
+        day_ms[k] = day_ms.get(k, 0) + value
+
+    for day_key, day in days.items():
+        if isinstance(day, dict):
+            add_day(day_key, day.get("total"))
+    for month_key, ms in months.items():
+        if tk and str(month_key) > tk[:7]:
+            continue
+        parts = str(month_key).split("-")
+        if len(parts) != 2:
+            continue
+        try:
+            my, mi = int(parts[0]), int(parts[1]) - 1
+        except ValueError:
+            continue
+        if my != y or not 0 <= mi <= 11:
+            continue
+        month_ms[mi] += screentime_num_ms(ms)
+    archived = years.get(y) if isinstance(years.get(y), dict) else years.get(str(y))
+    if isinstance(archived, dict):
+        for day_key, ms in archived.items():
+            add_day(day_key, ms)
+    out = []
+    for month in range(12):
+        dim = (datetime(y + (1 if month == 11 else 0), (month + 1) % 12 + 1, 1) - timedelta(days=1)).day
+        for dd in range(1, dim + 1):
+            key = "%04d-%02d-%02d" % (y, month + 1, dd)
+            if tk and key > tk:
+                continue
+            if day_ms.get(key, 0) > 0:
+                out.append({"date": key, "ms": day_ms[key]})
+    return month_ms, out
+
+
+def screentime_year_summary(days, months, years, year, today_key) -> dict:
+    month_ms, day_totals = screentime_merge_year(days, months, years, year, today_key)
+    months_out = []
+    total = 0
+    for month in range(12):
+        ms = month_ms[month]
+        total += ms
+        months_out.append({"month": month, "label": SCREENTIME_MONTHS[month], "ms": ms,
+                           "hours": "%dh" % screentime_round(ms / 3600000)})
+    return {"total": total, "months": months_out, "dayTotals": day_totals}
+
+
+def screentime_year_hours(year) -> int:
+    y = int(year)
+    if y % 4 != 0:
+        return 8760
+    if y % 100 != 0:
+        return 8784
+    return 8784 if y % 400 == 0 else 8760
+
+
+def screentime_pct_str(ms, divisor_ms) -> str:
+    if not divisor_ms or divisor_ms <= 0:
+        return "0%"
+    value = screentime_round((float(ms) / float(divisor_ms)) * 1000) / 10
+    text = "%.1f" % value
+    return (text[:-2] if text.endswith(".0") else text) + "%"
+
+
+def screentime_active_day_count(day_totals, min_ms) -> int:
+    return sum(1 for entry in day_totals if screentime_num_ms(entry.get("ms")) >= min_ms)
+
+
+def screentime_streak_stats(day_totals) -> dict:
+    longest = 0
+    longest_end = ""
+    last_active = ""
+    current = 0
+    run = 0
+    prev_ordinal = None
+    for entry in day_totals:
+        date = screentime_day_date(str(entry.get("date")))
+        if date is None:
+            continue
+        ordinal = date.toordinal()
+        run = run + 1 if prev_ordinal is not None and ordinal - prev_ordinal == 1 else 1
+        if run > longest:
+            longest = run
+            longest_end = str(entry.get("date"))
+        current = run
+        last_active = str(entry.get("date"))
+        prev_ordinal = ordinal
+    return {"longest": longest, "longestEnd": longest_end, "current": current, "lastActive": last_active}
+
+
+def screentime_longest_break(day_totals):
+    if len(day_totals) < 2:
+        return None
+    best = None
+    for index in range(1, len(day_totals)):
+        cur = screentime_day_date(str(day_totals[index].get("date")))
+        prev = screentime_day_date(str(day_totals[index - 1].get("date")))
+        if cur is None or prev is None:
+            continue
+        gap = (cur.toordinal() - prev.toordinal()) - 1
+        if gap >= 2 and (best is None or gap > best["days"]):
+            best = {"days": gap, "end": str(day_totals[index].get("date"))}
+    return best
+
+
+def screentime_monday_key(key) -> str:
+    date = screentime_day_date(str(key))
+    if date is None:
+        return ""
+    monday = date - timedelta(days=date.weekday())
+    return monday.strftime("%Y-%m-%d")
+
+
+def screentime_busiest_span(day_totals):
+    sums = {}
+    for entry in day_totals:
+        ms = screentime_num_ms(entry.get("ms"))
+        if ms <= 0:
+            continue
+        monday = screentime_monday_key(str(entry.get("date")))
+        if not monday:
+            continue
+        sums[monday] = sums.get(monday, 0) + ms
+    best = None
+    for key, ms in sums.items():
+        if best is None or ms > best["ms"]:
+            end = datetime.strptime(key, "%Y-%m-%d").date() + timedelta(days=6)
+            best = {"start": key, "end": end.strftime("%Y-%m-%d"), "ms": ms}
+    return best
+
+
+def screentime_weekday_pattern(day_totals, total_ms) -> dict:
+    sums = [0] * 7
+    weekday_sum = 0
+    for entry in day_totals:
+        date = screentime_day_date(str(entry.get("date")))
+        if date is None:
+            continue
+        each = screentime_num_ms(entry.get("ms"))
+        if each <= 0:
+            continue
+        day = (date.weekday() + 1) % 7
+        sums[day] += each
+        if 1 <= day <= 5:
+            weekday_sum += each
+    top = 0
+    for index in range(1, 7):
+        if sums[index] > sums[top]:
+            top = index
+    return {"top": SCREENTIME_WEEKDAYS[top],
+            "weekdayPct": screentime_round(weekday_sum / total_ms * 100) if total_ms > 0 else 0}
+
+
+def screentime_tracked_days(day_totals, year, today_key) -> int:
+    try:
+        this_year = int(str(today_key or "").split("-")[0])
+    except ValueError:
+        this_year = None
+    if this_year is not None and int(year) != this_year:
+        return 366 if screentime_year_hours(year) == 8784 else 365
+    if not day_totals:
+        return 0
+    first = None
+    for entry in day_totals:
+        candidate = str(entry.get("date") or "")
+        if screentime_day_date(candidate) is not None:
+            first = screentime_day_date(candidate)
+            break
+    if first is None:
+        return 0
+    today_date = screentime_day_date(str(today_key or ""))
+    if today_date is None:
+        return 0
+    span = (today_date - first).days + 1
+    return span if span > 0 else 0
+
+
+def screentime_month_coverage(day_totals, year, month) -> int:
+    count = 0
+    for entry in day_totals:
+        parts = str(entry.get("date") or "").split("-")
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            if int(parts[0]) == int(year) and int(parts[1]) - 1 == int(month):
+                count += 1
+    return count
+
+
+def screentime_year_facts_from_summary(summary, year, today_key) -> list:
+    if not isinstance(summary, dict):
+        return []
+    total = summary.get("total", 0)
+    if total <= 0:
+        return []
+    year = int(year)
+    months = summary.get("months", [])
+    day_totals = summary.get("dayTotals", [])
+    total_h = screentime_round(total / 3600000)
+    out = []
+    top = sorted([m for m in months if m.get("ms", 0) > 0], key=lambda m: m["ms"], reverse=True)
+    tk_parts = str(today_key or "").split("-")
+    try:
+        tk_year, tk_month = int(tk_parts[0]), int(tk_parts[1]) - 1
+    except (ValueError, IndexError):
+        tk_year, tk_month = None, None
+    pool = []
+    for month in top:
+        if year != tk_year or month["month"] != tk_month or screentime_month_coverage(day_totals, year, month["month"]) >= 14:
+            pool.append(month)
+    if not pool:
+        pool = top
+    quietest = min(pool, key=lambda m: m["ms"]) if pool else None
+    out.append({
+        "glyph": "\uf017", "label": "SCREEN SHARE",
+        "value": "%dh on screens \u00b7 %s of %d" % (total_h, screentime_pct_str(total, screentime_year_hours(year) * 3600000), year),
+        "sub": "The year's best-selling series. Greenlit for another season.",
+    })
+    if top:
+        out.append({
+            "glyph": "\uf073", "label": "TOP MONTHS",
+            "value": " \u00b7 ".join(month["label"] for month in top[:3]),
+            "sub": "Your heavy-hitting months, ranked.",
+        })
+    if quietest and top and quietest["month"] != top[0]["month"]:
+        out.append({
+            "glyph": "\uf06c", "label": "RECHARGE MONTH",
+            "value": "%s \u00b7 %dh, the screen's break" % (quietest["label"], screentime_round(quietest["ms"] / 3600000)),
+            "sub": "Even pixels take a vacation.",
+        })
+    if day_totals:
+        active = screentime_active_day_count(day_totals, SCREENTIME_MIN_ACTIVE_MS)
+        streaks = screentime_streak_stats(day_totals)
+        span = screentime_tracked_days(day_totals, year, today_key)
+        day_sum = sum(screentime_num_ms(entry.get("ms")) for entry in day_totals)
+        out.append({
+            "glyph": "\uf0f3", "label": "DAY COUNT",
+            "value": "Active on %d of %d tracked days" % (active, span),
+            "sub": "Day-one energy that keeps showing up.",
+        })
+        if streaks["longest"] > 1:
+            end_parts = streaks["longestEnd"].split("-")
+            end_month = int(end_parts[1]) - 1 if len(end_parts) > 1 else 0
+            out.append({
+                "glyph": "\uf06d", "label": "LONGEST STREAK",
+                "value": "%d days in a row" % streaks["longest"],
+                "sub": "Your lock-in stretch peaked in %s." % SCREENTIME_MONTHS[max(0, min(11, end_month))],
+            })
+        peak_key, peak_ms = "", 0
+        for entry in day_totals:
+            ms = screentime_num_ms(entry.get("ms"))
+            if ms > peak_ms:
+                peak_ms, peak_key = ms, str(entry.get("date"))
+        pp = peak_key.split("-")
+        peak_month = int(pp[1]) - 1 if len(pp) > 1 else 0
+        out.append({
+            "glyph": "\uf2d0", "label": "PEAK DAY",
+            "value": "%s %s \u00b7 %s, the year's high" % (SCREENTIME_MONTHS[max(0, min(11, peak_month))], pp[2] if len(pp) > 2 else "", screentime_fmt(peak_ms)),
+            "sub": "A new personal record. Nothing above it.",
+        })
+        brk = screentime_longest_break(day_totals)
+        if brk:
+            ep = brk["end"].split("-")
+            end_month = int(ep[1]) - 1 if len(ep) > 1 else 0
+            out.append({
+                "glyph": "\uf04c", "label": "LONGEST BREAK",
+                "value": "%d days offline" % brk["days"],
+                "sub": "Back on screens in %s. Nature is healing." % SCREENTIME_MONTHS[max(0, min(11, end_month))],
+            })
+        busiest_span = screentime_busiest_span(day_totals)
+        if busiest_span:
+            sp = busiest_span["start"].split("-")
+            ep = busiest_span["end"].split("-")
+            span_label = "%s %s" % (SCREENTIME_MONTHS[int(sp[1]) - 1], int(sp[2]))
+            span_label += ("\u2013%d" % int(ep[2])) if int(sp[1]) == int(ep[1]) else (" \u2013 %s %d" % (SCREENTIME_MONTHS[int(ep[1]) - 1], int(ep[2])))
+            out.append({
+                "glyph": "\uf091", "label": "BUSIEST WEEK",
+                "value": "%s \u00b7 %s, your peak week" % (span_label, screentime_fmt(busiest_span["ms"])),
+                "sub": "Rest was not on the schedule.",
+            })
+        if active > 0:
+            out.append({
+                "glyph": "\uf2f1", "label": "AVERAGE SCREEN DAY",
+                "value": "%s per active day" % screentime_fmt(screentime_round(day_sum / active)),
+                "sub": "A solid daily shift, no overtime attitude.",
+            })
+            pattern = screentime_weekday_pattern(day_totals, day_sum)
+            out.append({
+                "glyph": "\uf0e7", "label": "WEEKDAY RHYTHM",
+                "value": "%s leads \u00b7 %d%% weekdays" % (pattern["top"], pattern["weekdayPct"]),
+                "sub": "Midweek is your sweet spot.",
+            })
+    return out
+
+
+def screentime_first_data_year(days, months, years, fallback: int) -> int:
+    seen = []
+    for key in days:
+        if screentime_is_day_key(key):
+            try:
+                seen.append(int(str(key)[:4]))
+            except ValueError:
+                pass
+    for key in months:
+        if isinstance(key, str) and re.fullmatch(r"\d{4}-\d{2}", key):
+            seen.append(int(key[:4]))
+    for key in years:
+        if isinstance(key, str) and re.fullmatch(r"\d{4}", key):
+            seen.append(int(key))
+    return min(seen) if seen else fallback
+
+
+def screentime_data(state: dict, year_offset: int = 0) -> dict:
+    """Read history.json plus Vantage prefs and build every screen-time view."""
+    prefs = state.get("screentime") if isinstance(state.get("screentime"), dict) else {}
+    goal_log = screentime_parse_goal_log(prefs.get("goalLog"))
+    ignored = screentime_parse_ignored(prefs.get("ignoredApps"))
+    aliases = screentime_parse_aliases(prefs.get("appAliases"))
     try:
         raw = json.loads(Path(SCREENTIME_HISTORY).read_text())
     except (OSError, ValueError):
@@ -1212,25 +1741,20 @@ def screentime_data() -> dict:
     if not isinstance(raw, dict):
         raw = {}
     days = raw.get("days") if isinstance(raw.get("days"), dict) else {}
+    months = raw.get("months") if isinstance(raw.get("months"), dict) else {}
     years = raw.get("years") if isinstance(raw.get("years"), dict) else {}
     now = datetime.now()
     today_key = now.strftime("%Y-%m-%d")
-    today = days.get(today_key) if isinstance(days.get(today_key), dict) else {}
-    try:
-        total = int(today.get("total") or 0)
-    except (TypeError, ValueError):
-        total = 0
-    apps_raw = today.get("apps") if isinstance(today.get("apps"), dict) else {}
+    today_raw = days.get(today_key) if isinstance(days.get(today_key), dict) else {}
+    effective = screentime_filtered_day(today_raw, ignored, aliases)
+    total = effective["total"]
     apps = []
-    for name, ms in apps_raw.items():
-        try:
-            ms = int(ms or 0)
-        except (TypeError, ValueError):
-            ms = 0
-        if ms >= 60000:
-            apps.append({"app": str(name), "name": screentime_display_name(name), "ms": ms,
-                         "timeText": screentime_fmt(ms),
-                         "pct": round(100 * ms / total) if total > 0 else 0})
+    for name, ms in effective["apps"].items():
+        if ms < 60000:
+            continue
+        apps.append({"app": str(name), "name": screentime_display_name(name), "ms": ms,
+                     "timeText": screentime_fmt(ms),
+                     "pct": screentime_round(100 * ms / total) if total > 0 else 0})
     apps.sort(key=lambda item: item["ms"], reverse=True)
 
     def day_total(key: str) -> int:
@@ -1258,47 +1782,80 @@ def screentime_data() -> dict:
     insights = []
     if apps:
         top = apps[0]
-        insights.append({"label": "Top app", "value": "%s · (%d%%) · %s" %
+        insights.append({"label": "Top app", "value": "%s \u00b7 (%d%%) \u00b7 %s" %
                          (top["name"], top["pct"], top["timeText"])})
     else:
-        insights.append({"label": "Top app", "value": "—"})
+        insights.append({"label": "Top app", "value": "\u2014"})
     yesterday = day_total((now.date() - timedelta(days=1)).strftime("%Y-%m-%d"))
     if yesterday > 0:
         delta = total - yesterday
         insights.append({"label": "vs Yesterday", "value": "%s %s" %
                          ("-" if delta < 0 else "+", screentime_fmt(abs(delta)))})
     else:
-        insights.append({"label": "vs Yesterday", "value": "—"})
+        insights.append({"label": "vs Yesterday", "value": "\u2014"})
     busiest = max(week, key=lambda item: item["ms"]) if week else None
     insights.append({"label": "Busiest day (7d)",
-                     "value": "%s · %s" % (busiest["label"], busiest["text"])
-                     if busiest and busiest["ms"] > 0 else "—"})
+                     "value": "%s \u00b7 %s" % (busiest["label"], busiest["text"])
+                     if busiest and busiest["ms"] > 0 else "\u2014"})
 
-    year_key = str(now.year)
-    archived = years.get(year_key) if isinstance(years.get(year_key), dict) else {}
-    totals = {}
-    for key, value in archived.items():
-        if isinstance(key, str) and key.startswith(year_key):
-            try:
-                totals[key] = int(value or 0)
-            except (TypeError, ValueError):
-                pass
-    for key, value in days.items():
-        if isinstance(key, str) and key.startswith(year_key) and isinstance(value, dict):
-            try:
-                totals[key] = int(value.get("total") or 0)
-            except (TypeError, ValueError):
-                pass
-    year_total = sum(totals.values())
-    best_day = max(totals.items(), key=lambda item: item[1]) if totals else ("", 0)
-    year = {"totalText": screentime_fmt(year_total),
-            "activeDays": sum(1 for ms in totals.values() if ms > 0),
-            "bestDay": ("%s · %s" % (best_day[0], screentime_fmt(best_day[1]))) if best_day[1] > 0 else "—"}
+    goal_hours = screentime_goal_for_day(goal_log, today_key)
+    goal = None
+    if goal_hours > 0:
+        goal_ms = goal_hours * 3600000
+        goal = {"hours": goal_hours, "goalText": screentime_fmt(goal_ms),
+                "pct": min(100, screentime_round(total / goal_ms * 100)),
+                "remainingText": screentime_fmt(max(0, goal_ms - total)),
+                "reached": total >= goal_ms}
+
+    today_year = now.year
+    offset = max(0, int(year_offset or 0))
+    oldest = screentime_first_data_year(days, months, years, today_year)
+    year_num = max(oldest, today_year - offset)
+    offset = max(0, today_year - year_num)
+    summary = screentime_year_summary(days, months, years, year_num, today_key)
+    facts = screentime_year_facts_from_summary(summary, year_num, today_key)
+    year_months = summary["months"]
+    max_month = max((month["ms"] for month in year_months), default=0)
+    for month in year_months:
+        filled = 0
+        if max_month > 0 and month["ms"] > 0:
+            filled = max(1, min(12, screentime_round(12 * month["ms"] / max_month)))
+        month["bar"] = "\u2588" * filled + "\u2591" * (12 - filled)
+    year = {"year": year_num, "totalText": "%dh" % screentime_round(summary["total"] / 3600000),
+            "months": year_months, "monthsActive": sum(1 for month in year_months if month["ms"] > 0),
+            "facts": facts, "prevAllowed": year_num > oldest, "nextAllowed": offset > 0,
+            "oldestDataYear": oldest}
     return {"todayTotalText": screentime_fmt(total), "apps": apps, "week": week,
-            "weekTotalText": screentime_fmt(week_total), "insights": insights, "year": year}
+            "weekTotalText": screentime_fmt(week_total), "insights": insights, "year": year,
+            "goal": goal, "dailyGoalHours": goal_hours, "goalOptions": SCREENTIME_GOAL_OPTIONS,
+            "ignored": ignored, "aliasPairs": screentime_alias_pairs(aliases),
+            "ignoredApps": ", ".join(ignored), "appAliases": screentime_serialize_aliases(aliases)}
 
 
-def module_data(module: str, state: dict) -> object:
+def screentime_history_reset(wipe: bool) -> dict:
+    """Fallback when the tracker service is unreachable: edit history.json."""
+    path = Path(SCREENTIME_HISTORY)
+    try:
+        raw = json.loads(path.read_text())
+    except (OSError, ValueError):
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    if wipe:
+        raw = {"days": {}, "months": {}, "years": {}}
+    else:
+        days = raw.get("days") if isinstance(raw.get("days"), dict) else {}
+        days[datetime.now().strftime("%Y-%m-%d")] = {"total": 0, "apps": {}}
+        raw["days"] = days
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_private_json(path, raw)
+    except OSError as error:
+        return {"ok": False, "error": str(error)}
+    return {"ok": True}
+
+
+def module_data(module: str, state: dict, extra: str = "") -> object:
     if module == "monitor":
         return metrics()
     if module == "processes":
@@ -1360,7 +1917,11 @@ def module_data(module: str, state: dict) -> object:
     if module == "plugins":
         return plugins_data()
     if module == "screentime":
-        return screentime_data()
+        try:
+            offset = max(0, int(extra)) if extra else 0
+        except ValueError:
+            offset = 0
+        return screentime_data(state, offset)
     if module == "quick-toggles":
         return {"toggles": [
             {"id": "idle", "label": "Keep awake", "value": state.get("quickToggles", {}).get("idle", "unknown")},
@@ -1766,6 +2327,57 @@ def perform_action(name: str, args: list[str]) -> dict:
         return plugin_command("disable", args[0])
     elif name == "plugin-remove" and args:
         return plugin_command("remove", args[0], "--yes")
+    elif name == "screentime-goal" and args:
+        hours = screentime_parse_goal_hours(args[0])
+        with edit_state() as state:
+            section = state["screentime"]
+            section["goalLog"] = screentime_log_goal_change(section.get("goalLog"), datetime.now().strftime("%Y-%m-%d"), hours)
+        return {"ok": True}
+    elif name == "screentime-ignore-add" and args:
+        name_value = " ".join(args).strip().lower()
+        if not name_value:
+            return {"ok": False, "error": "Type an app name"}
+        with edit_state() as state:
+            section = state["screentime"]
+            ignored = screentime_parse_ignored(section.get("ignoredApps"))
+            if name_value not in ignored:
+                ignored.append(name_value)
+            section["ignoredApps"] = ", ".join(ignored)
+        return {"ok": True}
+    elif name == "screentime-ignore-remove" and args:
+        remove = args[0].strip().lower()
+        with edit_state() as state:
+            section = state["screentime"]
+            ignored = [item for item in screentime_parse_ignored(section.get("ignoredApps")) if item != remove]
+            section["ignoredApps"] = ", ".join(ignored)
+        return {"ok": True}
+    elif name == "screentime-alias-add" and args:
+        if len(args) >= 2:
+            source, target = args[0], args[1]
+        else:
+            source, separator, target = " ".join(args).partition("=")
+            if not separator:
+                return {"ok": False, "error": "Use from=to, for example zen=browser"}
+        source = source.strip().lower()
+        target = target.strip()
+        if not source or not target or source == "__proto__":
+            return {"ok": False, "error": "Use from=to, for example zen=browser"}
+        with edit_state() as state:
+            section = state["screentime"]
+            aliases = screentime_parse_aliases(section.get("appAliases"))
+            aliases[source] = target
+            section["appAliases"] = screentime_serialize_aliases(aliases)
+        return {"ok": True}
+    elif name == "screentime-alias-remove" and args:
+        remove = args[0].strip().lower()
+        with edit_state() as state:
+            section = state["screentime"]
+            aliases = screentime_parse_aliases(section.get("appAliases"))
+            aliases.pop(remove, None)
+            section["appAliases"] = screentime_serialize_aliases(aliases)
+        return {"ok": True}
+    elif name in {"screentime-reset", "screentime-wipe"}:
+        return screentime_history_reset(name == "screentime-wipe")
 
 
 def main() -> int:
@@ -1779,7 +2391,8 @@ def main() -> int:
     elif action == "windows":
         print(json.dumps(windows()))
     elif action == "data" and len(sys.argv) > 2:
-        print(json.dumps(module_data(sys.argv[2], read_state())))
+        extra = sys.argv[3] if len(sys.argv) > 3 else ""
+        print(json.dumps(module_data(sys.argv[2], read_state(), extra)))
     elif action == "search" and len(sys.argv) > 2:
         print(json.dumps(command_results(" ".join(sys.argv[2:]), read_state())))
     elif action == "action" and len(sys.argv) > 2:

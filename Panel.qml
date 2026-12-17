@@ -40,6 +40,10 @@ Panel {
   property string filterText: ""
   property string pendingRemove: ""
   property string moduleNotice: ""
+  property string pendingScreen: ""
+  property string screenInputMode: ""
+  property string screenInput: ""
+  property int screenYearOffset: 0
   readonly property var editedWarning: root.warningRules[root.thresholdKind] || null
   property var collapsedGroups: ({})
   // Which page the in-flight data request belongs to. One Process serves every
@@ -695,11 +699,30 @@ Panel {
       var st = root.moduleData || ({})
       if (st.error) rows.push({ glyph: "󰀦", title: String(st.error), kind: "value" })
       rows.push({ kind: "header", title: "Today · " + (st.todayTotalText || "0m") })
+      var stGoal = st.goal
+      if (stGoal) {
+        rows.push({
+          glyph: "󰥔", title: "Daily goal · " + String(stGoal.goalText || ""),
+          caption: stGoal.reached ? "Daily goal reached" : String(stGoal.remainingText || "") + " left of " + String(stGoal.goalText || "") + " goal",
+          value: String(stGoal.pct || 0) + "%", kind: "value"
+        })
+      }
       var stApps = Array.isArray(st.apps) ? st.apps : []
       if (stApps.length === 0) rows.push({ glyph: "󰥔", title: "No screen time yet", caption: "Focus any window to start tracking", kind: "value" })
       for (var sa = 0; sa < stApps.length; sa++) {
         var stApp = stApps[sa] || ({})
         rows.push({ glyph: "󰥔", title: String(stApp.name || stApp.app || ""), caption: String(stApp.pct || 0) + "% of today", value: String(stApp.timeText || ""), kind: "value" })
+      }
+      rows.push({ kind: "header", title: "Daily goal" })
+      var stGoalOptions = Array.isArray(st.goalOptions) ? st.goalOptions : [0, 4, 6, 8]
+      for (var sg = 0; sg < stGoalOptions.length; sg++) {
+        var goalHour = Number(stGoalOptions[sg])
+        rows.push({
+          glyph: "󰔟", title: goalHour === 0 ? "Off" : goalHour + "h",
+          caption: goalHour === 0 ? "No daily goal" : "Daily screen time goal",
+          kind: "select", checked: Number(st.dailyGoalHours || 0) === goalHour,
+          act: "screentime-goal", arg: String(goalHour)
+        })
       }
       rows.push({ kind: "header", title: "Last 7 days · " + (st.weekTotalText || "0m") })
       var stWeek = Array.isArray(st.week) ? st.week : []
@@ -714,10 +737,56 @@ Panel {
         rows.push({ glyph: "󰋼", title: String(stInsight.label || ""), value: String(stInsight.value || ""), kind: "value" })
       }
       var stYear = st.year || ({})
-      rows.push({ kind: "header", title: "This year" })
-      rows.push({ glyph: "󰃭", title: "Total", value: String(stYear.totalText || "0m"), kind: "value" })
-      rows.push({ glyph: "󰃭", title: "Active days", value: String(stYear.activeDays || 0), kind: "value" })
-      rows.push({ glyph: "󰃭", title: "Best day", value: String(stYear.bestDay || "—"), kind: "value" })
+      rows.push({ kind: "header", title: "Year " + String(stYear.year || "") + " · " + String(stYear.totalText || "0h") })
+      rows.push({ glyph: "󰃭", title: "Active months", caption: "Months with recorded time", value: String(stYear.monthsActive || 0) + " of 12", kind: "value" })
+      if (stYear.prevAllowed) rows.push({ glyph: "󰃫", title: "Previous year", caption: "Show an earlier year", kind: "action", act: "screentime-year-prev", chevron: true })
+      if (stYear.nextAllowed) rows.push({ glyph: "󰃭", title: "Next year", caption: "Show a later year", kind: "action", act: "screentime-year-next", chevron: true })
+      var stMonths = Array.isArray(stYear.months) ? stYear.months : []
+      for (var sm = 0; sm < stMonths.length; sm++) {
+        var stMonth = stMonths[sm] || ({})
+        rows.push({ glyph: "󰃭", title: String(stMonth.label || ""), caption: String(stMonth.bar || ""), value: String(stMonth.hours || "0h"), kind: "value" })
+      }
+      var stFacts = Array.isArray(stYear.facts) ? stYear.facts : []
+      if (stFacts.length === 0) rows.push({ glyph: "󰃭", title: "No screen time in " + String(stYear.year || "this year"), kind: "value" })
+      else {
+        rows.push({ kind: "header", title: "Insights " + String(stYear.year || "") })
+        for (var sf = 0; sf < stFacts.length; sf++) {
+          var stFact = stFacts[sf] || ({})
+          rows.push({ glyph: String(stFact.glyph || "󰋼"), title: String(stFact.label || ""), caption: String(stFact.value || "") + " · " + String(stFact.sub || ""), kind: "value" })
+        }
+      }
+      rows.push({ kind: "header", title: "Tracking" })
+      rows.push({ glyph: "󰀦", title: "Ignored apps", caption: "These apps do not count toward screen time", kind: "value" })
+      var stIgnored = Array.isArray(st.ignored) ? st.ignored : []
+      if (stIgnored.length === 0) rows.push({ glyph: "󰥔", title: "No ignored apps", kind: "value" })
+      for (var si2 = 0; si2 < stIgnored.length; si2++)
+        rows.push({ glyph: "󰅖", title: String(stIgnored[si2]), caption: "Ignored app", kind: "button", actionText: "Remove", act: "screentime-ignore-remove", arg: String(stIgnored[si2]) })
+      rows.push({ glyph: "󰐕", title: "Add ignored app", caption: "Hide an app from screen time", kind: "action", act: "screentime-ignore-ask", chevron: true })
+      rows.push({ glyph: "󰑕", title: "App aliases", caption: "Rename one app to another, for example zen=browser", kind: "value" })
+      var stPairs = Array.isArray(st.aliasPairs) ? st.aliasPairs : []
+      if (stPairs.length === 0) rows.push({ glyph: "󰥔", title: "No aliases", kind: "value" })
+      for (var sp2 = 0; sp2 < stPairs.length; sp2++) {
+        var stPair = stPairs[sp2] || ({})
+        rows.push({ glyph: "󰑕", title: String(stPair.from || "") + " → " + String(stPair.to || ""), caption: "App alias", kind: "button", actionText: "Remove", act: "screentime-alias-remove", arg: String(stPair.from || "") })
+      }
+      rows.push({ glyph: "󰐕", title: "Add alias", caption: "Type app=new name", kind: "action", act: "screentime-alias-ask", chevron: true })
+      rows.push({ kind: "header", title: "Data" })
+      rows.push({
+        glyph: "󰜺", title: root.pendingScreen === "reset" ? "Confirm reset today" : "Reset today",
+        caption: root.pendingScreen === "reset" ? "Tap confirm to clear today's time" : "Clear today's time. Past days stay.",
+        kind: "button", actionText: root.pendingScreen === "reset" ? "Confirm" : "Reset",
+        actionDanger: root.pendingScreen === "reset",
+        act: root.pendingScreen === "reset" ? "screentime-reset" : "screentime-reset-ask",
+        altText: root.pendingScreen === "reset" ? "Cancel" : "", altAct: "screentime-cancel"
+      })
+      rows.push({
+        glyph: "󰆴", title: root.pendingScreen === "wipe" ? "Confirm wipe all history" : "Wipe all history",
+        caption: root.pendingScreen === "wipe" ? "Tap confirm to delete all history. No undo." : "Delete all recorded screen time. No undo.",
+        kind: "button", actionText: root.pendingScreen === "wipe" ? "Confirm wipe" : "Wipe all",
+        actionDanger: root.pendingScreen === "wipe",
+        act: root.pendingScreen === "wipe" ? "screentime-wipe" : "screentime-wipe-ask",
+        altText: root.pendingScreen === "wipe" ? "Cancel" : "", altAct: "screentime-cancel"
+      })
       return rows
     }
     if (root.activeModule === "quick-toggles") {
@@ -871,6 +940,12 @@ Panel {
       networkDetailsProc.running = true
       return
     }
+    if (id === "screentime") {
+      root.dataRequest = id
+      dataProc.command = ["/usr/bin/python3", root.corePath, "data", "screentime", String(root.screenYearOffset)]
+      dataProc.running = true
+      return
+    }
     root.dataRequest = id
     dataProc.command = ["/usr/bin/python3", root.corePath, "data", id]
     dataProc.running = true
@@ -887,6 +962,10 @@ Panel {
     root.filterText = ""
     root.pendingRemove = ""
     root.moduleNotice = ""
+    root.pendingScreen = ""
+    root.screenInputMode = ""
+    root.screenInput = ""
+    root.screenYearOffset = 0
     root.moduleData = ({})
     if (id === "settings" && !root.stateData.alerts) stateProc.running = true
     if (id !== "gpu-boot") root.loadModule(id)
@@ -915,6 +994,10 @@ Panel {
     root.filterText = ""
     root.pendingRemove = ""
     root.moduleNotice = ""
+    root.pendingScreen = ""
+    root.screenInputMode = ""
+    root.screenInput = ""
+    root.screenYearOffset = 0
     root.moduleData = ({})
     root.refreshTab()
   }
@@ -931,11 +1014,67 @@ Panel {
     if (root.hostWidget && root.hostWidget.setBarMetric) root.hostWidget.setBarMetric(value)
     root.refresh()
   }
+  function screentimeService() {
+    if (root.bar && root.bar.shell && typeof root.bar.shell.serviceFor === "function")
+      return root.bar.shell.serviceFor("ken.vantage")
+    return null
+  }
+  function pushScreenPrefs(parsed) {
+    var svc = root.screentimeService()
+    if (!svc || typeof svc.setTrackingPrefs !== "function" || !parsed) return
+    var pairs = Array.isArray(parsed.aliasPairs) ? parsed.aliasPairs : []
+    var aliases = []
+    for (var i = 0; i < pairs.length; i++)
+      aliases.push(String(pairs[i].from || "") + "=" + String(pairs[i].to || ""))
+    svc.setTrackingPrefs(String(parsed.ignoredApps || ""), aliases.join(", "))
+  }
+  function submitScreenInput() {
+    var text = String(root.screenInput || "").trim()
+    var mode = root.screenInputMode
+    root.screenInputMode = ""
+    root.screenInput = ""
+    if (text === "") return
+    if (mode === "ignore") root.runAction("screentime-ignore-add", text)
+    else if (mode === "alias") root.runAction("screentime-alias-add", text)
+  }
   function runAction(name, arg, arg2) {
     if (name === "plugin-ask-remove") {
       root.pendingRemove = String(arg || "")
       root.refreshModule()
       return
+    }
+    if (name === "screentime-ignore-ask") {
+      root.screenInputMode = "ignore"
+      root.screenInput = ""
+      root.refreshModule()
+      return
+    }
+    if (name === "screentime-alias-ask") {
+      root.screenInputMode = "alias"
+      root.screenInput = ""
+      root.refreshModule()
+      return
+    }
+    if (name === "screentime-reset-ask") { root.pendingScreen = "reset"; root.refreshModule(); return }
+    if (name === "screentime-wipe-ask") { root.pendingScreen = "wipe"; root.refreshModule(); return }
+    if (name === "screentime-cancel") { root.pendingScreen = ""; root.refreshModule(); return }
+    if (name === "screentime-year-prev") { root.screenYearOffset = root.screenYearOffset + 1; root.refreshModule(); return }
+    if (name === "screentime-year-next") { root.screenYearOffset = Math.max(0, root.screenYearOffset - 1); root.refreshModule(); return }
+    if (name === "screentime-goal") root.pendingScreen = ""
+    if (name === "screentime-reset" || name === "screentime-wipe") {
+      root.pendingScreen = ""
+      var screenSvc = root.screentimeService()
+      if (screenSvc) {
+        if (name === "screentime-reset" && typeof screenSvc.resetToday === "function") screenSvc.resetToday()
+        else if (name === "screentime-wipe" && typeof screenSvc.resetAll === "function") screenSvc.resetAll()
+        else screenSvc = null
+        if (screenSvc) {
+          root.moduleNotice = ""
+          root.refreshModule()
+          screenRefreshTimer.restart()
+          return
+        }
+      }
     }
     if (name === "plugin-remove") root.pendingRemove = ""
     root.moduleNotice = ""
@@ -1060,6 +1199,7 @@ Panel {
           // Same answer (the usual poll): keep the old object so the list is not
           // rebuilt under a slider that is being dragged.
           if (JSON.stringify(parsed) !== JSON.stringify(root.moduleData)) root.moduleData = parsed
+          if (root.dataRequest === "screentime") root.pushScreenPrefs(parsed)
         } catch (error) { root.moduleData = ({}) }
       }
     }
@@ -1072,10 +1212,16 @@ Panel {
       try {
         var result = JSON.parse(String(actionOutput.text))
         if (code !== 0 || result.ok === false) root.moduleNotice = String(result.error || "Action failed")
-        else if (root.activeModule === "startup" || root.activeModule === "plugins") root.moduleNotice = ""
+        else if (root.activeModule === "startup" || root.activeModule === "plugins" || root.activeModule === "screentime") root.moduleNotice = ""
       } catch (error) {}
       root.refreshModule()
     }
+  }
+  Timer {
+    id: screenRefreshTimer
+    interval: 2500
+    repeat: false
+    onTriggered: root.refreshModule()
   }
   Process {
     id: alertProc
@@ -1687,6 +1833,7 @@ Panel {
           ActionChip {
             visible: card.row.kind === "button" && (card.row.actionText || "") !== ""
             label: card.row.actionText || ""
+            danger: card.row.actionDanger === true
             onClicked: {
               if (card.row.actionAct) root.runAction(card.row.actionAct,
                 card.row.actionArg !== undefined ? card.row.actionArg : card.row.arg, card.row.arg2)
@@ -1755,7 +1902,7 @@ Panel {
       id: keys
       anchors.fill: parent
       implicitHeight: column.implicitHeight
-      blocked: commandField.activeFocus || filterField.activeFocus || root.wifiPrompt !== "" || thresholdField.activeFocus || scratchpadField.activeFocus
+      blocked: commandField.activeFocus || filterField.activeFocus || screenField.activeFocus || root.wifiPrompt !== "" || thresholdField.activeFocus || scratchpadField.activeFocus
       onCloseRequested: root.activeModule !== "" ? root.closeModule() : root.close()
       onTextKey: function(text, modifiers) {
         if (root.activeModule === "shelf" && (modifiers & Qt.ControlModifier)
@@ -1902,6 +2049,28 @@ Panel {
           text: root.query
           onTextChanged: if (root.activeModule === "command-bar" && text !== root.query) root.search(text)
           onAccepted: if (root.rows().length > 0) root.activateRow(root.rows()[0])
+        }
+
+        TextField {
+          id: screenField
+          visible: root.activeModule === "screentime" && root.screenInputMode !== ""
+          width: parent.width
+          height: Style.space(30)
+          placeholderText: root.screenInputMode === "ignore" ? "App name to ignore" : "Alias from=to, for example zen=browser"
+          font.family: root.uiFont
+          font.pixelSize: Style.font.body
+          text: root.screenInput
+          onTextChanged: if (visible && text !== root.screenInput) root.screenInput = text
+          onAccepted: root.submitScreenInput()
+          onVisibleChanged: {
+            if (visible) { text = root.screenInput; forceActiveFocus() }
+            else text = ""
+          }
+          Keys.onEscapePressed: {
+            root.screenInputMode = ""
+            root.screenInput = ""
+            text = ""
+          }
         }
 
         // ---- System ----
@@ -2259,7 +2428,7 @@ Panel {
             wrapMode: Text.Wrap
           }
           Text {
-            visible: (root.activeModule === "startup" || root.activeModule === "plugins") && root.moduleNotice !== ""
+            visible: (root.activeModule === "startup" || root.activeModule === "plugins" || root.activeModule === "screentime") && root.moduleNotice !== ""
             width: parent.width
             text: root.moduleNotice
             color: Commons.Color.urgent

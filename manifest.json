@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "ken.vantage",
   "name": "Vantage",
-  "version": "3.6.0",
+  "version": "3.7.0",
   "author": "ken",
   "description": "A unified Omarchy control center for system plugins and workflows, tracking the Vorssaint menu panel.",
   "license": "GPL-3.0-or-later",

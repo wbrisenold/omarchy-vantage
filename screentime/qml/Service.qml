@@ -146,6 +146,10 @@ Item {
     // write so readers compare lowercase keys only.
     property var ignoredApps: []
     property var appAliases: ({})
+    function applyVantagePrefs() {
+        var prefs = prefsAdapter.screentime || ({});
+        root.setTrackingPrefs(prefs.ignoredApps || "", prefs.appAliases || "");
+    }
     function setTrackingPrefs(ignored, aliases) {
         var nextAliases = Model.parseAppAliases(aliases);
         // Refolding is idempotent, so a serialize compare is enough to
@@ -452,6 +456,22 @@ Item {
             property var days: ({})
             property var months: ({})
             property var years: ({})
+        }
+    }
+
+    // Vantage keeps screen-time prefs in its own state file; watch it so
+    // ignored apps and aliases apply even before the panel opens.
+    FileView {
+        id: prefsFile
+        path: root.home + "/.local/state/omarchy/vantage/state.json"
+        watchChanges: true
+        printErrors: false
+        onFileChanged: reload()
+        onLoaded: root.applyVantagePrefs()
+        onAdapterUpdated: root.applyVantagePrefs()
+        JsonAdapter {
+            id: prefsAdapter
+            property var screentime: ({})
         }
     }
 
