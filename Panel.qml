@@ -2225,15 +2225,6 @@ Panel {
           }
         }
 
-        Loader {
-          id: doctorSummary
-          visible: root.activeTab === 0 && root.activeModule === ""
-          width: parent.width
-          source: Qt.resolvedUrl("DoctorSummary.qml")
-          height: item ? item.implicitHeight : 0
-          onLoaded: if (item) item.panel = root
-        }
-
         // ---- Network / Processes / Audio / Display / Utilities ----
         Column {
           visible: root.activeModule === "" && root.activeTab !== 0 && root.activeTab !== 5
