@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import "."
 
 Column {
     id: pane

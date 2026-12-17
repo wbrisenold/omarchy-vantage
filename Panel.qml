@@ -1916,10 +1916,28 @@ Panel {
       onTabRequested: function(direction) { root.selectTab(root.activeTab + direction) }
       onActivateRequested: root.activateSelection()
 
-      Column {
-        id: column
-        width: parent.width
-        spacing: Style.space(12)
+      Flickable {
+        id: contentScroll
+        anchors.fill: parent
+        contentWidth: width
+        contentHeight: column.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        ScrollBar.vertical: ScrollBar {
+          policy: ScrollBar.AsNeeded
+          width: Style.space(4)
+          contentItem: Rectangle {
+            implicitWidth: Style.space(4)
+            radius: width / 2
+            color: Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.28)
+          }
+          background: null
+        }
+
+        Column {
+          id: column
+          width: contentScroll.width
+          spacing: Style.space(12)
 
         // brand mark, centered, 52x30 like upstream
         Item {
@@ -2073,6 +2091,17 @@ Panel {
           }
         }
 
+        // Doctor is the first card on the System summary so its status is
+        // visible without requiring the user to scroll past the metrics.
+        Loader {
+          id: doctorSummary
+          visible: root.activeTab === 0 && root.activeModule === ""
+          width: parent.width
+          source: Qt.resolvedUrl("DoctorSummary.qml")
+          height: item ? item.implicitHeight : 0
+          onLoaded: if (item) item.panel = root
+        }
+
         // ---- System ----
         Rectangle {
           visible: root.activeTab === 0 && root.activeModule === ""
@@ -2090,38 +2119,6 @@ Panel {
             anchors.top: parent.top
             anchors.margins: Style.space(11)
             spacing: Style.space(9)
-
-            SectionLabel {
-              visible: warningRepeater.count > 0
-              label: "WARNINGS"
-            }
-            ScrollList {
-              id: warningScroll
-              visible: warningRepeater.count > 0
-              maxHeight: Style.space(130)
-              body: warningColumn
-
-              Connections {
-                target: root
-                function onSelectedIndexChanged() {
-                  if (root.activeModule === "" && root.activeTab === 0)
-                    root.revealRow(warningScroll, warningRepeater.itemAt(root.selectedIndex))
-                }
-              }
-              Column {
-                id: warningColumn
-                width: warningScroll.width - Style.space(8)
-                spacing: Style.space(4)
-                Repeater {
-                  id: warningRepeater
-                  model: root.warningRows()
-                  delegate: RowCard {
-                    row: modelData
-                    rowIndex: index
-                  }
-                }
-              }
-            }
 
             SectionLabel { label: "SUMMARY" }
             Row {
@@ -2812,6 +2809,7 @@ Panel {
               }
             }
           }
+        }
         }
       }
 
