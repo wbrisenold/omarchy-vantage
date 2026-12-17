@@ -6,14 +6,9 @@ A control centre in the Omarchy bar, providing system stats, network, audio, pro
 
 <table>
   <tr>
-    <td align="center"><img src="screenshots/system.png" width="240" alt="System page"><br><sub>System</sub></td>
+    <td align="center"><img src="screenshots/system.png" width="240" alt="System summary"><br><sub>System</sub></td>
+    <td align="center"><img src="screenshots/doctor.png" width="240" alt="System summary with Omarchy Doctor"><br><sub>System + Doctor</sub></td>
     <td align="center"><img src="screenshots/network.png" width="240" alt="Network page"><br><sub>Network</sub></td>
-    <td align="center"><img src="screenshots/shelf.png" width="240" alt="Shelf scratchpad page"><br><sub>Shelf</sub></td>
-  </tr>
-  <tr>
-    <td align="center"><img src="screenshots/controls.png" width="240" alt="Controls page"><br><sub>Controls</sub></td>
-    <td align="center"><img src="screenshots/utilities.png" width="240" alt="Utilities page"><br><sub>Utilities</sub></td>
-    <td align="center"><img src="screenshots/settings.png" width="240" alt="Settings page"><br><sub>Settings</sub></td>
   </tr>
 </table>
 
@@ -24,6 +19,7 @@ A control centre in the Omarchy bar, providing system stats, network, audio, pro
 
 ## What it does
 - **System** — CPU, GPU, memory, disk and battery summary, load graphs, uptime and temperature
+- **Omarchy Doctor** — actionable health checks, plain-language findings, fix history and Codex handoff from the System summary
 - **Network** — connection state, traffic, Wi-Fi, DNS presets, speed test and public IP check
 - **Processes** — search, sort and kill by PID
 - **Audio** — output and input choice, microphone mute, sink and per-app volume
