@@ -4,17 +4,18 @@ A control centre in the Omarchy bar, providing system stats, network, audio, pro
 
 ## Screenshots
 
-| System | Network |
-| --- | --- |
-| ![System](screenshots/system.png) | ![Network](screenshots/network.png) |
-
-| Shelf | Controls |
-| --- | --- |
-| ![Shelf](screenshots/shelf.png) | ![Controls](screenshots/controls.png) |
-
-| Utilities | Settings |
-| --- | --- |
-| ![Utilities](screenshots/utilities.png) | ![Settings](screenshots/settings.png) |
+<table>
+  <tr>
+    <td align="center"><img src="screenshots/system.png" width="240" alt="System page"><br><sub>System</sub></td>
+    <td align="center"><img src="screenshots/network.png" width="240" alt="Network page"><br><sub>Network</sub></td>
+    <td align="center"><img src="screenshots/shelf.png" width="240" alt="Shelf scratchpad page"><br><sub>Shelf</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="screenshots/controls.png" width="240" alt="Controls page"><br><sub>Controls</sub></td>
+    <td align="center"><img src="screenshots/utilities.png" width="240" alt="Utilities page"><br><sub>Utilities</sub></td>
+    <td align="center"><img src="screenshots/settings.png" width="240" alt="Settings page"><br><sub>Settings</sub></td>
+  </tr>
+</table>
 
 ## Quicklinks
 - **GitHub:** https://github.com/wbrisenold/omarchy-vantage
