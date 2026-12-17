@@ -2,6 +2,20 @@
 
 A control centre in the Omarchy bar, providing system stats, network, audio, processes, display controls and small utilities through a single themed card.
 
+## Screenshots
+
+| System | Network |
+| --- | --- |
+| ![System](screenshots/system.png) | ![Network](screenshots/network.png) |
+
+| Shelf | Controls |
+| --- | --- |
+| ![Shelf](screenshots/shelf.png) | ![Controls](screenshots/controls.png) |
+
+| Utilities | Settings |
+| --- | --- |
+| ![Utilities](screenshots/utilities.png) | ![Settings](screenshots/settings.png) |
+
 ## Quicklinks
 - **GitHub:** https://github.com/wbrisenold/omarchy-vantage
 - **Plugin:** `omarchy plugin add https://github.com/wbrisenold/omarchy-vantage --enable`
@@ -16,6 +30,7 @@ A control centre in the Omarchy bar, providing system stats, network, audio, pro
 - **Controls** — window switcher, layout save and restore, Dock, shelf, clipboard, quick toggles and command bar
 - **Utilities** — clipboard pins and link cleaning, snippets, cleaner, ports, quit apps, fan modes, GPU boot profiles, pointer settings and settings export
 - **Bar metric** — optional figure in the bar, such as free disk space
+- **Shelf scratchpad** — auto-saved notes with copy, paste and clear, plus copy and remove for shelf items
 
 Everything runs locally. Python does the system reads; QML draws the panel.
 

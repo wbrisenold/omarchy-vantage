@@ -63,20 +63,18 @@ Panel {
   readonly property bool networkVisible: root.opened && root.activeTab === 1 && root.activeModule === ""
 
   // ---------------------------------------------------------------- tokens
-  // Vorssaint dark palette: systemBlue accent, white@7.5% cards, white@11%
-  // hairlines, secondary text around 60%. Typography is SF Pro upstream, so
-  // the panel asks for the proportional UI face instead of the shell's
-  // monospace, which made every label read wide and heavy.
-  readonly property color blue: "#0a84ff"
+  // Omarchy theme palette: the active theme accent drives highlights, text and
+  // hairlines come from the popup surface, and labels use the shell font.
+  readonly property color blue: Commons.Color.accent
   readonly property color ink: Commons.Color.popups.text
   readonly property color dim: Qt.rgba(ink.r, ink.g, ink.b, 0.58)
   readonly property color faint: Qt.rgba(ink.r, ink.g, ink.b, 0.34)
-  readonly property color cardFill: Qt.rgba(ink.r, ink.g, ink.b, 0.055)
-  readonly property color cardBorder: Qt.rgba(ink.r, ink.g, ink.b, 0.09)
-  readonly property color rowHot: Qt.rgba(ink.r, ink.g, ink.b, 0.09)
-  readonly property color tileFill: Qt.rgba(ink.r, ink.g, ink.b, 0.05)
-  readonly property string uiFont: "sans-serif"
-  readonly property int cardRadius: Style.space(12)
+  readonly property color cardFill: Style.normalFill
+  readonly property color cardBorder: Qt.rgba(ink.r, ink.g, ink.b, 0.16)
+  readonly property color rowHot: Style.hoverFill
+  readonly property color tileFill: Style.normalFill
+  readonly property string uiFont: Style.font.family
+  readonly property int cardRadius: Style.cornerRadius
 
   readonly property var tabs: [
     { id: "system", label: "System", glyph: "󰓅" },
@@ -589,10 +587,11 @@ Panel {
     }
     if (root.activeModule === "shelf") {
       var items = Array.isArray(m.items) ? m.items : []
-      rows.push({ kind: "header", title: "Shelf" })
-      if (items.length === 0) rows.push({ glyph: "󰉉", title: "Shelf is empty", kind: "value" })
+              rows.push({ kind: "header", title: items.length > 0 ? "Items · " + items.length : "Items" })
+      rows.push({ glyph: "󰅇", title: "Paste from clipboard", caption: "Add the clipboard text as an item", kind: "action", act: "shelf-add-current" })
+      if (items.length === 0) rows.push({ glyph: "󰉉", title: "Shelf is empty", caption: "Drop files here or paste text", kind: "value" })
       for (var s = 0; s < Math.min(items.length, 8); s++)
-        rows.push({ glyph: "󰉉", title: String(items[s]).replace(/\s+/g, " ").slice(0, 46), caption: "Shelf item", kind: "button", actionText: "Remove", act: "shelf-remove", arg: String(s), arg2: m.revision })
+        rows.push({ glyph: "󰉉", title: String(items[s]).replace(/\s+/g, " ").slice(0, 42), caption: "Shelf item", kind: "button", actionText: "Copy", act: "shelf-copy", arg: String(s), altText: "Remove", altAct: "shelf-remove", altArg: String(s), altArg2: m.revision })
       if (items.length > 0) {
         rows.push({ glyph: "󰊌", title: "Open first", caption: "Open the newest item", kind: "action", act: "shelf-open", arg: "0" })
         rows.push({ glyph: "󰆴", title: "Clear shelf", caption: "Remove every item", kind: "button", actionText: "Clear", act: "shelf-clear" })
@@ -828,10 +827,24 @@ Panel {
   }
   function runAction(name, arg, arg2) {
     var command = ["/usr/bin/python3", root.corePath, "action", name]
-    if (arg !== undefined && arg !== null && String(arg) !== "") command.push(String(arg))
-    if (arg2 !== undefined && arg2 !== null && String(arg2) !== "") command.push(String(arg2))
+    var args = Array.isArray(arg) ? arg : [arg, arg2]
+    for (var i = 0; i < args.length; i++)
+      if (args[i] !== undefined && args[i] !== null && String(args[i]) !== "") command.push(String(args[i]))
     actionProc.command = command
     actionProc.running = true
+  }
+  function localShelfPath(value) {
+    var s = String(value || "")
+    if (s.indexOf("file://") === 0) {
+      s = s.slice(7)
+      try { s = decodeURIComponent(s) } catch (error) {}
+    }
+    return s
+  }
+  function addShelfText(value) {
+    var text = String(value || "")
+    if (text.trim() === "") return
+    root.runAction("shelf-add", text)
   }
   function selectTab(index) {
     root.activeTab = Math.max(0, Math.min(root.tabs.length - 1, index))
@@ -1116,23 +1129,49 @@ Panel {
   component VsSwitch: Item {
     id: sw
     property bool checked: false
-    width: Style.space(42)
-    height: Style.space(24)
+    width: Style.space(38)
+    height: Style.space(20)
     Rectangle {
       id: track
       anchors.fill: parent
-      radius: height / 2
-      color: sw.checked ? root.blue : Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.18)
-      Behavior on color { ColorAnimation { duration: Style.duration(130) } }
+      radius: root.cardRadius
+      color: sw.checked ? Qt.rgba(root.blue.r, root.blue.g, root.blue.b, 0.16) : root.cardFill
+      border.width: 1
+      border.color: sw.checked ? Qt.rgba(root.blue.r, root.blue.g, root.blue.b, 0.75) : root.cardBorder
+      Behavior on color { ColorAnimation { duration: Style.duration(120) } }
+      Behavior on border.color { ColorAnimation { duration: Style.duration(120) } }
       Rectangle {
-        width: parent.height - Style.space(4)
+        width: parent.height - Style.space(8)
         height: width
-        radius: width / 2
-        y: Style.space(2)
-        x: sw.checked ? parent.width - width - Style.space(2) : Style.space(2)
-        color: "#ffffff"
+        radius: root.cardRadius
+        y: Style.space(4)
+        x: sw.checked ? parent.width - width - Style.space(4) : Style.space(4)
+        color: sw.checked ? root.blue : root.dim
         Behavior on x { NumberAnimation { duration: Style.duration(130); easing.type: Easing.OutCubic } }
+        Behavior on color { ColorAnimation { duration: Style.duration(120) } }
       }
+    }
+  }
+
+  component SectionLabel: Row {
+    id: labelRow
+    property string label: ""
+    spacing: Style.space(6)
+    Rectangle {
+      width: Style.space(2)
+      height: Style.space(10)
+      radius: 1
+      color: root.blue
+      anchors.verticalCenter: parent.verticalCenter
+    }
+    Text {
+      text: labelRow.label
+      color: root.dim
+      font.family: root.uiFont
+      font.pixelSize: Style.font.caption
+      font.weight: Font.DemiBold
+      font.letterSpacing: 0.8
+      anchors.verticalCenter: parent.verticalCenter
     }
   }
 
@@ -1141,8 +1180,10 @@ Panel {
     property string label: ""
     property string glyph: ""
     property string value: ""
-    radius: Style.space(9)
+    radius: root.cardRadius
     color: root.tileFill
+    border.width: 1
+    border.color: root.cardBorder
     implicitHeight: Style.space(54)
 
     Column {
@@ -1213,13 +1254,13 @@ Panel {
     height: Style.space(5)
     Rectangle {
       anchors.fill: parent
-      radius: height / 2
+      radius: root.cardRadius
       color: Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.14)
     }
     Rectangle {
       width: Math.max(2, parent.width * Math.max(0, Math.min(1, bar.percent / 100)))
       height: parent.height
-      radius: height / 2
+      radius: root.cardRadius
       color: root.blue
     }
   }
@@ -1261,7 +1302,7 @@ Panel {
       }
       Text {
         id: usageValue
-        width: Style.space(96)
+        width: Style.space(132)
         text: usage.detail
         color: root.dim
         font.family: root.uiFont
@@ -1276,8 +1317,94 @@ Panel {
       y: usageRow.height + Style.space(2)
       // Drawn under the bar it describes, not across the value column.
       x: Style.space(96)
-      width: Math.max(Style.space(40), parent.width - Style.space(96) - Style.space(96) - Style.space(8))
+      width: Math.max(Style.space(40), parent.width - Style.space(96) - usageValue.width - Style.space(8))
       values: usage.spark
+    }
+  }
+
+  component ScratchButton: Rectangle {
+    id: sb
+    property string label: ""
+    property string glyph: ""
+    property bool primary: false
+    property bool danger: false
+    property bool enabled: true
+    signal clicked()
+    height: Style.space(28)
+    radius: root.cardRadius
+    opacity: sb.enabled ? 1 : 0.36
+    readonly property bool hot: sb.enabled && sbMouse.containsMouse
+    readonly property color tone: sb.danger ? Commons.Color.urgent : sb.primary ? root.blue : root.ink
+    color: sbMouse.pressed ? Qt.rgba(tone.r, tone.g, tone.b, 0.20)
+      : sb.hot ? Qt.rgba(tone.r, tone.g, tone.b, 0.12)
+      : sb.primary ? Qt.rgba(root.blue.r, root.blue.g, root.blue.b, 0.10)
+      : root.cardFill
+    border.width: 1
+    border.color: sb.hot ? Qt.rgba(tone.r, tone.g, tone.b, 0.55)
+      : sb.primary ? Qt.rgba(root.blue.r, root.blue.g, root.blue.b, 0.40)
+      : root.cardBorder
+    Behavior on color { ColorAnimation { duration: Style.duration(120) } }
+    Behavior on border.color { ColorAnimation { duration: Style.duration(120) } }
+    Row {
+      anchors.centerIn: parent
+      spacing: Style.space(5)
+      Text {
+        visible: sb.glyph !== ""
+        text: sb.glyph
+        color: sb.primary || sb.hot ? sb.tone : root.dim
+        font.family: Style.font.family
+        font.pixelSize: Style.font.bodySmall
+      }
+      Text {
+        text: sb.label
+        color: sb.primary ? root.blue : sb.hot ? sb.tone : root.dim
+        font.family: root.uiFont
+        font.pixelSize: Style.font.bodySmall
+        font.weight: Font.Medium
+      }
+    }
+    MouseArea {
+      id: sbMouse
+      anchors.fill: parent
+      enabled: sb.enabled
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: sb.clicked()
+    }
+  }
+
+  component ActionChip: Rectangle {
+    id: chip
+    property string label: ""
+    property bool danger: false
+    signal clicked()
+    readonly property bool hot: chipMouse.containsMouse
+    readonly property color tone: chip.danger ? Commons.Color.urgent : root.blue
+    width: chipLabel.implicitWidth + Style.space(14)
+    height: Style.space(22)
+    radius: root.cardRadius
+    color: chipMouse.pressed ? Qt.rgba(tone.r, tone.g, tone.b, 0.20)
+      : chip.hot ? Qt.rgba(tone.r, tone.g, tone.b, 0.12)
+      : Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.035)
+    border.width: 1
+    border.color: chip.hot ? Qt.rgba(tone.r, tone.g, tone.b, 0.45) : root.cardBorder
+    Behavior on color { ColorAnimation { duration: Style.duration(120) } }
+    Behavior on border.color { ColorAnimation { duration: Style.duration(120) } }
+    Text {
+      id: chipLabel
+      anchors.centerIn: parent
+      text: chip.label
+      color: chip.hot ? chip.tone : root.dim
+      font.family: root.uiFont
+      font.pixelSize: Style.font.bodySmall
+      font.weight: Font.Medium
+    }
+    MouseArea {
+      id: chipMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: chip.clicked()
     }
   }
 
@@ -1290,10 +1417,12 @@ Panel {
     radius: root.cardRadius
     color: card.row.kind === "header" ? "transparent"
       : rowMouse.containsMouse ? root.rowHot
-      : (root.keyboardCursor && root.selectedIndex === card.rowIndex) ? Qt.rgba(root.blue.r, root.blue.g, root.blue.b, 0.10)
+      : (root.keyboardCursor && root.selectedIndex === card.rowIndex) ? Qt.rgba(root.blue.r, root.blue.g, root.blue.b, 0.12)
       : root.cardFill
     border.width: card.row.kind === "header" ? 0 : 1
-    border.color: root.cardBorder
+    border.color: rowMouse.containsMouse ? Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.26)
+      : (root.keyboardCursor && root.selectedIndex === card.rowIndex) ? Qt.rgba(root.blue.r, root.blue.g, root.blue.b, 0.55)
+      : root.cardBorder
     // Cache the card as a texture: scrolling a long list then moves pixels
     // instead of repainting every row, which is what made the lists drag.
     layer.enabled: true
@@ -1304,16 +1433,28 @@ Panel {
       else if (card.row.module) root.openModule(card.row.module)
     }
 
-    Text {
+    Row {
       visible: card.row.kind === "header"
       anchors.left: parent.left
       anchors.leftMargin: Style.space(4)
       anchors.verticalCenter: parent.verticalCenter
-      text: String(card.row.title || "").toUpperCase()
-      color: root.faint
-      font.family: root.uiFont
-      font.pixelSize: Style.font.bodySmall
-      font.letterSpacing: 0.6
+      spacing: Style.space(6)
+      Rectangle {
+        width: Style.space(2)
+        height: Style.space(10)
+        radius: 1
+        color: root.blue
+        anchors.verticalCenter: parent.verticalCenter
+      }
+      Text {
+        text: String(card.row.title || "").toUpperCase()
+        color: root.dim
+        font.family: root.uiFont
+        font.pixelSize: Style.font.caption
+        font.weight: Font.DemiBold
+        font.letterSpacing: 0.6
+        anchors.verticalCenter: parent.verticalCenter
+      }
     }
 
     MouseArea {
@@ -1382,7 +1523,7 @@ Panel {
         Row {
           id: tailRow
           anchors.verticalCenter: parent.verticalCenter
-          spacing: Style.space(8)
+          spacing: Style.space(5)
           PanelSlider {
             visible: card.row.kind === "slider"
             width: Style.space(84)
@@ -1419,21 +1560,20 @@ Panel {
             font.pixelSize: Style.font.bodySmall
             anchors.verticalCenter: parent.verticalCenter
           }
-          Text {
-            visible: card.row.kind === "button"
-            text: card.row.actionText || ""
-            color: stopMouse.containsMouse ? root.blue : root.faint
-            font.family: root.uiFont
-            font.pixelSize: Style.font.bodySmall
-            anchors.verticalCenter: parent.verticalCenter
-            MouseArea {
-              id: stopMouse
-              anchors.fill: parent
-              anchors.margins: -Style.space(6)
-              hoverEnabled: true
-              cursorShape: Qt.PointingHandCursor
-              onClicked: root.activateRow(card.row)
+          ActionChip {
+            visible: card.row.kind === "button" && (card.row.actionText || "") !== ""
+            label: card.row.actionText || ""
+            onClicked: {
+              if (card.row.actionAct) root.runAction(card.row.actionAct,
+                card.row.actionArg !== undefined ? card.row.actionArg : card.row.arg, card.row.arg2)
+              else root.activateRow(card.row)
             }
+          }
+          ActionChip {
+            visible: card.row.kind === "button" && (card.row.altText || "") !== ""
+            label: card.row.altText || ""
+            danger: true
+            onClicked: root.runAction(card.row.altAct, card.row.altArg, card.row.altArg2)
           }
           Text {
             visible: card.row.chevron === true
@@ -1461,7 +1601,18 @@ Panel {
     contentHeight: body ? body.implicitHeight : 0
     clip: true
     boundsBehavior: Flickable.StopAtBounds
-    ScrollBar.vertical: ScrollBar { active: view.contentHeight > view.height }
+    ScrollBar.vertical: ScrollBar {
+      id: listBar
+      active: view.contentHeight > view.height
+      policy: ScrollBar.AsNeeded
+      width: Style.space(3)
+      background: null
+      contentItem: Rectangle {
+        implicitWidth: Style.space(3)
+        radius: root.cardRadius
+        color: Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.26)
+      }
+    }
   }
 
   // ---------------------------------------------------------------- panel
@@ -1480,8 +1631,13 @@ Panel {
       id: keys
       anchors.fill: parent
       implicitHeight: column.implicitHeight
-      blocked: commandField.activeFocus || root.wifiPrompt !== "" || thresholdField.activeFocus
+      blocked: commandField.activeFocus || root.wifiPrompt !== "" || thresholdField.activeFocus || scratchpadField.activeFocus
       onCloseRequested: root.activeModule !== "" ? root.closeModule() : root.close()
+      onTextKey: function(text, modifiers) {
+        if (root.activeModule === "shelf" && (modifiers & Qt.ControlModifier)
+            && (text === "\u0016" || text.toLowerCase() === "v"))
+          root.runAction("shelf-add-current")
+      }
       onMoveRequested: function(dx, dy) {
         if (dy !== 0) root.moveSelection(dy)
         else if (dx !== 0) root.selectTab(root.activeTab + dx)
@@ -1513,37 +1669,52 @@ Panel {
         Rectangle {
           visible: root.activeModule === ""
           width: parent.width
-          height: Style.space(38)
-          radius: Style.space(12)
+          height: Style.space(36)
+          radius: root.cardRadius
           color: root.cardFill
           border.width: 1
           border.color: root.cardBorder
 
           Row {
             anchors.fill: parent
-            anchors.margins: Style.space(4)
+            anchors.margins: Style.space(3)
+            spacing: Style.space(2)
             Repeater {
               model: root.tabs
               delegate: Item {
                 id: tabItem
                 required property var modelData
                 required property int index
-                width: parent.width / root.tabs.length
+                width: (parent.width - Style.space(2) * (root.tabs.length - 1)) / root.tabs.length
                 height: parent.height
                 Rectangle {
                   anchors.fill: parent
-                  radius: Style.space(8)
-                  color: root.activeTab === tabItem.index ? root.blue : "transparent"
+                  radius: root.cardRadius
+                  color: root.activeTab === tabItem.index ? Qt.rgba(root.blue.r, root.blue.g, root.blue.b, 0.14)
+                    : tabMouse.containsMouse ? root.rowHot : "transparent"
+                  border.width: root.activeTab === tabItem.index ? 1 : 0
+                  border.color: Qt.rgba(root.blue.r, root.blue.g, root.blue.b, 0.55)
+                  Behavior on color { ColorAnimation { duration: Style.duration(120) } }
+                }
+                Rectangle {
+                  visible: root.activeTab === tabItem.index
+                  anchors.bottom: parent.bottom
+                  anchors.horizontalCenter: parent.horizontalCenter
+                  width: parent.width - Style.space(16)
+                  height: Style.space(2)
+                  color: root.blue
                 }
                 Text {
                   anchors.centerIn: parent
                   text: tabItem.modelData.glyph
-                  color: root.activeTab === tabItem.index ? "#ffffff" : root.dim
+                  color: root.activeTab === tabItem.index ? root.blue : tabMouse.containsMouse ? root.ink : root.dim
                   font.family: Style.font.family
                   font.pixelSize: Style.font.subtitle
                 }
                 MouseArea {
+                  id: tabMouse
                   anchors.fill: parent
+                  hoverEnabled: true
                   cursorShape: Qt.PointingHandCursor
                   onClicked: root.selectTab(tabItem.index)
                 }
@@ -1564,10 +1735,10 @@ Panel {
             anchors.verticalCenter: parent.verticalCenter
             Rectangle {
               anchors.fill: parent
-              radius: Style.space(7)
+              radius: root.cardRadius
               color: backMouse.containsMouse ? root.rowHot : root.cardFill
               border.width: 1
-              border.color: root.cardBorder
+              border.color: backMouse.containsMouse ? Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.26) : root.cardBorder
             }
             Text {
               anchors.centerIn: parent
@@ -1627,14 +1798,9 @@ Panel {
             anchors.margins: Style.space(11)
             spacing: Style.space(9)
 
-            Text {
+            SectionLabel {
               visible: warningRepeater.count > 0
-              text: "WARNINGS"
-              color: root.dim
-              font.family: root.uiFont
-              font.pixelSize: Style.font.caption
-              font.weight: Font.DemiBold
-              font.letterSpacing: 0.8
+              label: "WARNINGS"
             }
             ScrollList {
               id: warningScroll
@@ -1652,7 +1818,7 @@ Panel {
               Column {
                 id: warningColumn
                 width: warningScroll.width - Style.space(8)
-                spacing: Style.space(6)
+                spacing: Style.space(4)
                 Repeater {
                   id: warningRepeater
                   model: root.warningRows()
@@ -1664,14 +1830,7 @@ Panel {
               }
             }
 
-            Text {
-              text: "SUMMARY"
-              color: root.dim
-              font.family: root.uiFont
-              font.pixelSize: Style.font.caption
-              font.weight: Font.DemiBold
-              font.letterSpacing: 0.8
-            }
+            SectionLabel { label: "SUMMARY" }
             Row {
               width: parent.width
               spacing: Style.space(6)
@@ -1697,14 +1856,7 @@ Panel {
 
             Rectangle { width: parent.width; height: 1; color: root.cardBorder }
 
-            Text {
-              text: "HARDWARE USAGE"
-              color: root.dim
-              font.family: root.uiFont
-              font.pixelSize: Style.font.caption
-              font.weight: Font.DemiBold
-              font.letterSpacing: 0.8
-            }
+            SectionLabel { label: "HARDWARE USAGE" }
             UsageRow {
               glyph: "󰓅"
               title: "CPU"
@@ -1851,7 +2003,7 @@ Panel {
             Column {
               id: listColumn
               width: parent.width
-              spacing: Style.space(6)
+              spacing: Style.space(4)
               Repeater {
                 model: root.rows()
                 delegate: RowCard {
@@ -1883,7 +2035,7 @@ Panel {
                 required property var modelData
                 required property int index
                 width: parent.width
-                spacing: Style.space(6)
+                spacing: Style.space(4)
 
                 property int startIndex: {
                   var n = 0
@@ -1913,6 +2065,13 @@ Panel {
                     rotation: groupColumn.isCollapsed ? 0 : 90
                     anchors.verticalCenter: parent.verticalCenter
                   }
+                  Rectangle {
+                    width: Style.space(2)
+                    height: Style.space(10)
+                    radius: 1
+                    color: root.blue
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
                   Text {
                     text: groupColumn.modelData.title
                     color: root.dim
@@ -1922,7 +2081,7 @@ Panel {
                     font.letterSpacing: 0.8
                     anchors.verticalCenter: parent.verticalCenter
                   }
-                  Item { width: parent.width - Style.space(70) - countText.width; height: 1 }
+                  Item { width: parent.width - Style.space(78) - countText.width; height: 1 }
                   Text {
                     id: countText
                     text: groupColumn.enabledCount + "/" + groupColumn.modelData.ids.length
@@ -1936,7 +2095,7 @@ Panel {
 
                 Column {
                   width: parent.width
-                  spacing: Style.space(6)
+                  spacing: Style.space(4)
                   visible: !groupColumn.isCollapsed
 
                   Repeater {
@@ -2016,13 +2175,221 @@ Panel {
                 onAccepted: if (thresholdSave.enabled) thresholdSave.clicked()
                 Keys.onEscapePressed: root.thresholdKind = ""
               }
-              Button {
+              ScratchButton {
                 id: thresholdSave
-                text: "Save"
+                width: Style.space(58)
+                height: Style.space(30)
+                label: "Save"
+                primary: true
                 enabled: root.editedWarning !== null && !alertProc.running
                   && thresholdField.acceptableInput && Number(thresholdField.text) !== thresholdField.savedValue
                 onClicked: root.saveWarningSetting("thresholds", root.thresholdKind, thresholdField.text)
               }
+            }
+          }
+          Column {
+            id: scratchpadBox
+            property bool syncing: false
+            property bool saving: false
+            readonly property bool focused: scratchpadField.activeFocus
+            readonly property bool busy: scratchpadSaveTimer.running || saving
+            visible: root.activeModule === "shelf"
+            width: parent.width
+            spacing: Style.space(6)
+
+            function syncFromPanel() {
+              if (root.activeModule !== "shelf") return
+              var m = root.moduleData || ({})
+              if (m.scratchpad === undefined || m.scratchpad === null) return
+              var saved = String(m.scratchpad)
+              if (scratchpadField.text === saved) {
+                if (!scratchpadSaveTimer.running) scratchpadBox.saving = false
+                return
+              }
+              if (scratchpadField.activeFocus || scratchpadSaveTimer.running || actionProc.running) return
+              scratchpadBox.syncing = true
+              scratchpadField.text = saved
+              scratchpadBox.syncing = false
+              scratchpadBox.saving = false
+            }
+            function scheduleSave() {
+              if (scratchpadBox.syncing) return
+              scratchpadBox.saving = true
+              scratchpadSaveTimer.restart()
+            }
+            function pasteClipboard() {
+              if (clipboardReadProc.running) return
+              clipboardReadProc.running = true
+            }
+            Process {
+              id: clipboardReadProc
+              command: ["wl-paste", "--no-newline"]
+              stdout: StdioCollector {
+                onStreamFinished: {
+                  var clip = String(text || "")
+                  if (clip === "") return
+                  scratchpadField.insert(scratchpadField.cursorPosition, clip)
+                  scratchpadField.forceActiveFocus()
+                }
+              }
+            }
+            Timer {
+              id: scratchpadSaveTimer
+              interval: 400
+              onTriggered: {
+                if (actionProc.running) { restart(); return }
+                root.runAction("scratchpad-save", scratchpadField.text)
+              }
+            }
+            Item {
+              width: parent.width
+              height: Style.space(16)
+              Row {
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(6)
+                Rectangle {
+                  width: Style.space(2)
+                  height: Style.space(10)
+                  radius: 1
+                  color: root.blue
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+                Text {
+                  text: "SCRATCHPAD"
+                  color: root.dim
+                  font.family: root.uiFont
+                  font.pixelSize: Style.font.caption
+                  font.weight: Font.DemiBold
+                  font.letterSpacing: 0.8
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+              }
+              Row {
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(5)
+                visible: scratchpadField.text !== ""
+                Rectangle {
+                  width: Style.space(5)
+                  height: Style.space(5)
+                  radius: width / 2
+                  color: scratchpadBox.busy ? root.faint : root.blue
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+                Text {
+                  text: scratchpadBox.busy ? "SAVING" : "SAVED"
+                  color: scratchpadBox.busy ? root.faint : root.dim
+                  font.family: root.uiFont
+                  font.pixelSize: Style.font.caption
+                  font.weight: Font.DemiBold
+                  font.letterSpacing: 0.6
+                  anchors.verticalCenter: parent.verticalCenter
+                }
+              }
+            }
+            Rectangle {
+              id: scratchpadCard
+              width: parent.width
+              radius: root.cardRadius
+              color: Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.04)
+              border.width: 1
+              border.color: scratchpadBox.focused ? root.blue : root.cardBorder
+              Behavior on border.color { ColorAnimation { duration: Style.duration(120) } }
+              implicitHeight: scratchpadColumn.implicitHeight
+              Column {
+                id: scratchpadColumn
+                width: parent.width
+                spacing: 0
+                Item {
+                  width: parent.width
+                  height: Style.space(108)
+                  ScrollView {
+                    id: scratchpadScroll
+                    anchors.fill: parent
+                    anchors.leftMargin: Style.space(11)
+                    anchors.rightMargin: Style.space(9)
+                    anchors.topMargin: Style.space(10)
+                    anchors.bottomMargin: Style.space(6)
+                    clip: true
+                    ScrollBar.vertical: ScrollBar {
+                      policy: ScrollBar.AsNeeded
+                      width: Style.space(3)
+                      contentItem: Rectangle {
+                        implicitWidth: Style.space(3)
+                        radius: width / 2
+                        color: Qt.rgba(root.ink.r, root.ink.g, root.ink.b, 0.24)
+                      }
+                    }
+                    TextArea {
+                      id: scratchpadField
+                      width: scratchpadScroll.availableWidth
+                      placeholderText: "Type or paste your notes…"
+                      placeholderTextColor: root.faint
+                      wrapMode: TextEdit.Wrap
+                      color: root.ink
+                      selectionColor: Qt.rgba(root.blue.r, root.blue.g, root.blue.b, 0.38)
+                      selectedTextColor: Commons.Color.background
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.body
+                      selectByMouse: true
+                      activeFocusOnPress: true
+                      background: null
+                      padding: 0
+                      onTextChanged: scratchpadBox.scheduleSave()
+                      Keys.onEscapePressed: keys.forceActiveFocus()
+                    }
+                  }
+                }
+                Rectangle {
+                  width: parent.width
+                  height: 1
+                  color: root.cardBorder
+                }
+                Item {
+                  width: parent.width
+                  height: Style.space(38)
+                  Row {
+                    anchors.fill: parent
+                    anchors.margins: Style.space(5)
+                    spacing: Style.space(5)
+                    ScratchButton {
+                      width: (parent.width - Style.space(10)) / 3
+                      height: parent.height
+                      label: "Copy"
+                      glyph: "󰅇"
+                      primary: true
+                      enabled: scratchpadField.text !== ""
+                      onClicked: {
+                        scratchpadSaveTimer.stop()
+                        scratchpadBox.saving = false
+                        root.runAction("scratchpad-copy", scratchpadField.text)
+                      }
+                    }
+                    ScratchButton {
+                      width: (parent.width - Style.space(10)) / 3
+                      height: parent.height
+                      label: "Paste"
+                      glyph: "󰉉"
+                      onClicked: scratchpadBox.pasteClipboard()
+                    }
+                    ScratchButton {
+                      width: (parent.width - Style.space(10)) / 3
+                      height: parent.height
+                      label: "Clear"
+                      glyph: "󰆴"
+                      danger: true
+                      enabled: scratchpadField.text !== ""
+                      onClicked: scratchpadField.text = ""
+                    }
+                  }
+                }
+              }
+            }
+            Connections {
+              target: root
+              function onModuleDataChanged() { scratchpadBox.syncFromPanel() }
+              function onActiveModuleChanged() { scratchpadBox.syncFromPanel() }
             }
           }
           ScrollList {
@@ -2043,7 +2410,7 @@ Panel {
             Column {
               id: detailColumn
               width: parent.width
-              spacing: Style.space(6)
+              spacing: Style.space(4)
               Repeater {
                 id: detailRepeater
                 model: root.activeModule === "" ? [] : root.rows()
@@ -2072,10 +2439,10 @@ Panel {
               height: parent.height
               Rectangle {
                 anchors.fill: parent
-                radius: Style.space(8)
+                radius: root.cardRadius
                 color: footMouse.containsMouse ? root.rowHot : root.cardFill
                 border.width: 1
-                border.color: root.cardBorder
+                border.color: footMouse.containsMouse ? Qt.rgba(root.blue.r, root.blue.g, root.blue.b, 0.45) : root.cardBorder
               }
               Row {
                 anchors.centerIn: parent
@@ -2106,6 +2473,35 @@ Panel {
               }
             }
           }
+        }
+      }
+
+      DropArea {
+        id: shelfDrop
+        anchors.fill: parent
+        enabled: root.activeModule === "shelf"
+        visible: enabled
+        keys: ["text/uri-list", "text/plain"]
+        onEntered: function(drag) { drag.accept(Qt.CopyAction) }
+        onDropped: function(drop) {
+          var added = false
+          if (drop.hasUrls) {
+            var paths = []
+            for (var i = 0; i < drop.urls.length; i++)
+              paths.push(root.localShelfPath(String(drop.urls[i])))
+            if (paths.length > 0) {
+              root.runAction("shelf-add-items", paths)
+              added = true
+            }
+          } else if (drop.hasText) {
+            var text = String(drop.text || "")
+            if (text.trim() !== "") {
+              root.addShelfText(text)
+              added = true
+            }
+          }
+          if (added) drop.accept(Qt.CopyAction)
+          else drop.accepted = false
         }
       }
     }

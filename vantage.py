@@ -68,6 +68,7 @@ def defaults() -> dict:
         "thresholds": {kind: rule["default"] for kind, rule in ALERT_RULES.items()},
         "warningMessages": {},
         "shelf": [],
+        "scratchpad": "",
         "clipboard": [],
         "clipboardPins": [],
         "snippets": [],
@@ -850,7 +851,8 @@ def module_data(module: str, state: dict) -> object:
         return clipboard()
     if module == "shelf":
         items = state["shelf"]
-        return {"items": items, "revision": shelf_revision(items)}
+        return {"items": items, "revision": shelf_revision(items),
+                "scratchpad": str(state.get("scratchpad", ""))}
     if module == "network":
         wifi = wifi_status()
         return {**network_details(state), "wifi": wifi,
@@ -934,6 +936,36 @@ def perform_action(name: str, args: list[str]) -> dict:
             if 0 <= index < len(items):
                 items.pop(index)
         return {"ok": True, "items": state["shelf"]}
+    elif name == "shelf-add-items" and args:
+        with edit_state() as state:
+            for arg in reversed(args):
+                item = str(arg)[:4000]
+                if item:
+                    state["shelf"].insert(0, item)
+            del state["shelf"][50:]
+        return {"ok": True, "items": state["shelf"]}
+    elif name == "shelf-copy" and args:
+        try:
+            item = str(read_state()["shelf"][int(args[0])])
+        except (ValueError, IndexError):
+            return {"ok": False, "error": "no such item"}
+        subprocess.run(["wl-copy"], input=item, text=True, check=False, timeout=3,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return {"ok": True}
+    elif name == "scratchpad-save":
+        text = args[0] if len(args) == 1 else " ".join(args)
+        text = text[:100000]
+        with edit_state() as state:
+            state["scratchpad"] = text
+        return {"ok": True, "length": len(text)}
+    elif name == "scratchpad-copy":
+        text = (args[0] if len(args) == 1 else " ".join(args))[:100000]
+        with edit_state() as state:
+            state["scratchpad"] = text
+        if text:
+            subprocess.run(["wl-copy"], input=text, text=True, check=False, timeout=3,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return {"ok": True, "length": len(text)}
     elif name == "shelf-add-current":
         try:
             item = subprocess.check_output(["wl-paste", "--no-newline"], text=True, stderr=subprocess.DEVNULL, timeout=2)[:4000]
