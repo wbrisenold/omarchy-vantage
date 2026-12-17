@@ -94,11 +94,10 @@ Panel {
   ]
 
   readonly property var controlGroups: [
-    { title: "WINDOWS", ids: ["switcher", "dock", "window-layout", "apps"] },
     { title: "FILES", ids: ["shelf", "clipboard"] },
     { title: "TOOLS", ids: ["quick-toggles", "command-bar", "snippets", "cleanup", "ports", "input"] }
   ]
-  readonly property var utilityIds: ["clipboard", "shelf", "command-bar", "pods", "fan", "gpu-boot", "snippets", "cleanup", "ports", "apps", "startup", "plugins", "screentime", "input", "settings"]
+  readonly property var utilityIds: ["clipboard", "shelf", "command-bar", "pods", "fan", "gpu-boot", "snippets", "cleanup", "ports", "startup", "plugins", "screentime", "input", "settings"]
 
   function moduleState(id) { return (root.stateData && root.stateData.modules && root.stateData.modules[id]) || ({}) }
   function moduleEnabled(id) { var m = root.moduleState(id); return m.installed !== false && m.enabled !== false }
@@ -501,7 +500,7 @@ Panel {
         rows.push({
           glyph: root.glyphFor(id), title: root.moduleName(id),
           caption: root.moduleCaption(id),
-          kind: "switch", checked: root.moduleEnabled(id), module: id
+          kind: "action", module: id, chevron: true
         })
       }
     }
@@ -515,7 +514,6 @@ Panel {
       // A module switched off in Controls leaves the panel, the way an
       // uninstalled feature does upstream; Settings still lists it to switch
       // it back on.
-      if (id !== "settings" && !root.moduleEnabled(id)) continue
       rows.push({
         glyph: root.glyphFor(id), title: root.moduleName(id),
         caption: root.moduleCaption(id), kind: "action", module: id, chevron: true
@@ -572,9 +570,10 @@ Panel {
       rows.push({ kind: "header", title: "Features" })
       for (var i = 0; i < root.catalog.length; i++) {
         var item = root.catalog[i]
+        if (["switcher", "dock", "window-layout", "apps"].indexOf(item.id) >= 0) continue
         rows.push({
           glyph: root.glyphFor(item.id), title: item.name, caption: item.category,
-          kind: "switch", checked: root.moduleEnabled(item.id), module: item.id
+          kind: "action", module: item.id, chevron: true
         })
       }
       rows.push({ kind: "header", title: "Data" })
@@ -2397,8 +2396,8 @@ Panel {
                         glyph: root.glyphFor(modelData),
                         title: root.moduleName(modelData),
                         caption: root.moduleCaption(modelData),
-                        kind: "switch",
-                        checked: root.moduleEnabled(modelData),
+                        kind: "action",
+                        chevron: true,
                         module: modelData
                       })
                       rowIndex: groupColumn.startIndex + index
