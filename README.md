@@ -29,7 +29,9 @@ A control centre in the Omarchy bar, providing system stats, network, audio, pro
 - **Audio** — output and input choice, microphone mute, sink and per-app volume
 - **Display** — brightness, layout and monitor actions
 - **Controls** — window switcher, layout save and restore, Dock, shelf, clipboard, quick toggles and command bar
-- **Utilities** — clipboard pins and link cleaning, snippets, cleaner, ports, quit apps, fan modes, GPU boot profiles, pointer settings and settings export
+- **Utilities** — clipboard pins and link cleaning, snippets, cleaner, ports, quit apps, startup applications, plugin manager, fan modes, GPU boot profiles, pointer settings and settings export
+- **Startup applications** — search and switch XDG autostart entries and Hyprland autostart lines on or off; changes take effect at next login
+- **Plugins** — search Omarchy shell plugins, enable or disable them, and uninstall third-party plugins
 - **Bar metric** — optional figure in the bar, such as free disk space
 - **Shelf scratchpad** — auto-saved notes with copy, paste and clear, plus copy and remove for shelf items
 
