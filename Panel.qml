@@ -37,6 +37,9 @@ Panel {
   property string warningNotice: ""
   property var warningRules: ({})
   property string thresholdKind: ""
+  property string filterText: ""
+  property string pendingRemove: ""
+  property string moduleNotice: ""
   readonly property var editedWarning: root.warningRules[root.thresholdKind] || null
   property var collapsedGroups: ({})
   // Which page the in-flight data request belongs to. One Process serves every
@@ -91,7 +94,7 @@ Panel {
     { title: "FILES", ids: ["shelf", "clipboard"] },
     { title: "TOOLS", ids: ["quick-toggles", "command-bar", "snippets", "cleanup", "ports", "input"] }
   ]
-  readonly property var utilityIds: ["clipboard", "shelf", "command-bar", "pods", "fan", "gpu-boot", "snippets", "cleanup", "ports", "apps", "input", "settings"]
+  readonly property var utilityIds: ["clipboard", "shelf", "command-bar", "pods", "fan", "gpu-boot", "snippets", "cleanup", "ports", "apps", "startup", "plugins", "input", "settings"]
 
   function moduleState(id) { return (root.stateData && root.stateData.modules && root.stateData.modules[id]) || ({}) }
   function moduleEnabled(id) { var m = root.moduleState(id); return m.installed !== false && m.enabled !== false }
@@ -109,6 +112,7 @@ Panel {
       "quick-toggles": "󰒓", "clipboard": "󰅇", "command-bar": "󰆍",
       "pods": "󰏖", "fan": "󰈐", "gpu-boot": "󰢮", "settings": "󰒓",
       "snippets": "󰅇", "cleanup": "󰃢", "ports": "󰈀", "apps": "󰅖", "input": "󰍽",
+      "startup": "󰀹", "plugins": "󰐱",
       "monitor": "󰓅", "processes": "󰆍", "audio": "󰕾", "display": "󰍹"
     }
     return map[id] || "󰒓"
@@ -527,6 +531,13 @@ Panel {
     return { glyph: "󰖟", title: "Upstream (Vorssaint)", caption: caption, kind: "action", act: "open-upstream", chevron: true }
   }
 
+  function matchesFilter(values) {
+    var needle = root.filterText.trim().toLowerCase()
+    if (needle === "") return true
+    for (var i = 0; i < values.length; i++)
+      if (String(values[i] || "").toLowerCase().indexOf(needle) >= 0) return true
+    return false
+  }
   function detailRows() {
     var m = root.moduleData || ({})
     var rows = []
@@ -618,6 +629,65 @@ Panel {
       var modes = ["firmware", "quiet", "balanced", "max", "auto"]
       for (var f = 0; f < modes.length; f++)
         rows.push({ glyph: "󰈐", title: modes[f].charAt(0).toUpperCase() + modes[f].slice(1), caption: "Cooling mode", kind: "action", act: "fan", arg: modes[f] })
+      return rows
+    }
+    if (root.activeModule === "startup") {
+      var groups = Array.isArray(m.items) ? m.items : []
+      var shown = []
+      var onCount = 0
+      for (var sg = 0; sg < groups.length; sg++) {
+        var entry = groups[sg]
+        if (entry.enabled) onCount++
+        if (matchesFilter([entry.name, entry.command, entry.source === "hypr" ? "Hyprland" : ""])) shown.push(entry)
+      }
+      rows.push({ kind: "header", title: groups.length > 0 ? onCount + " of " + groups.length + " on" : "Startup applications" })
+      if (m.error) rows.push({ glyph: "󰀦", title: String(m.error), kind: "value" })
+      if (shown.length === 0) rows.push({
+        glyph: "󰀹", title: groups.length === 0 ? "No startup applications" : "Nothing matches “" + root.filterText.trim() + "”",
+        kind: "value"
+      })
+      for (var sr = 0; sr < shown.length; sr++) {
+        var se = shown[sr]
+        rows.push({
+          glyph: "󰀹", title: String(se.name || se.id),
+          caption: (se.source === "hypr" ? "Hyprland · " : "") + String(se.command || ""),
+          kind: "toggle", checked: se.enabled === true,
+          act: "startup-set", arg: String(se.id), arg2: se.enabled === true ? "off" : "on"
+        })
+      }
+      rows.push({ glyph: "󰋼", title: "Takes effect at next login", caption: "↑↓ move · Enter switch", kind: "value" })
+      return rows
+    }
+    if (root.activeModule === "plugins") {
+      var plugins = Array.isArray(m.items) ? m.items : []
+      var visible = []
+      var enabledPlugins = 0
+      for (var pl = 0; pl < plugins.length; pl++) {
+        var plugin = plugins[pl]
+        if (plugin.enabled) enabledPlugins++
+        if (matchesFilter([plugin.name, plugin.id, (plugin.kinds || []).join(" ")])) visible.push(plugin)
+      }
+      rows.push({ kind: "header", title: plugins.length > 0 ? enabledPlugins + " of " + plugins.length + " on" : "Plugins" })
+      if (m.error) rows.push({ glyph: "󰀦", title: String(m.error), kind: "value" })
+      if (visible.length === 0) rows.push({
+        glyph: "󰐱", title: plugins.length === 0 ? "No plugins" : "Nothing matches “" + root.filterText.trim() + "”",
+        kind: "value"
+      })
+      for (var pr = 0; pr < visible.length; pr++) {
+        var p = visible[pr]
+        var kinds = Array.isArray(p.kinds) && p.kinds.length > 0 ? " · " + p.kinds.join(", ") : ""
+        var removable = p.firstParty !== true && p.id !== "ken.vantage"
+        rows.push({
+          glyph: "󰐱", title: String(p.name || p.id),
+          caption: (p.firstParty === true ? "Omarchy" : "Third-party") + " · " + String(p.id) + kinds + (p.canDisable === false ? " · protected" : ""),
+          kind: "toggle", checked: p.enabled === true,
+          act: p.canDisable === false ? "" : (p.enabled === true ? "plugin-disable" : "plugin-enable"),
+          arg: String(p.id),
+          altText: removable ? (root.pendingRemove === p.id ? "Confirm" : "Uninstall") : "",
+          altAct: root.pendingRemove === p.id ? "plugin-remove" : "plugin-ask-remove",
+          altArg: String(p.id)
+        })
+      }
       return rows
     }
     if (root.activeModule === "quick-toggles") {
@@ -784,6 +854,9 @@ Panel {
     root.activeModule = id
     root.selectedIndex = 0
     root.query = ""
+    root.filterText = ""
+    root.pendingRemove = ""
+    root.moduleNotice = ""
     root.moduleData = ({})
     if (id === "settings" && !root.stateData.alerts) stateProc.running = true
     if (id !== "gpu-boot") root.loadModule(id)
@@ -809,6 +882,9 @@ Panel {
     root.activeModule = ""
     root.selectedIndex = 0
     root.dataRequest = ""
+    root.filterText = ""
+    root.pendingRemove = ""
+    root.moduleNotice = ""
     root.moduleData = ({})
     root.refreshTab()
   }
@@ -826,6 +902,13 @@ Panel {
     root.refresh()
   }
   function runAction(name, arg, arg2) {
+    if (name === "plugin-ask-remove") {
+      root.pendingRemove = String(arg || "")
+      root.refreshModule()
+      return
+    }
+    if (name === "plugin-remove") root.pendingRemove = ""
+    root.moduleNotice = ""
     var command = ["/usr/bin/python3", root.corePath, "action", name]
     var args = Array.isArray(arg) ? arg : [arg, arg2]
     for (var i = 0; i < args.length; i++)
@@ -952,7 +1035,18 @@ Panel {
     }
   }
   Process { id: toggleProc; onExited: root.refresh() }
-  Process { id: actionProc; onExited: root.refreshModule() }
+  Process {
+    id: actionProc
+    stdout: StdioCollector { id: actionOutput }
+    onExited: function(code) {
+      try {
+        var result = JSON.parse(String(actionOutput.text))
+        if (code !== 0 || result.ok === false) root.moduleNotice = String(result.error || "Action failed")
+        else if (root.activeModule === "startup" || root.activeModule === "plugins") root.moduleNotice = ""
+      } catch (error) {}
+      root.refreshModule()
+    }
+  }
   Process {
     id: alertProc
     stdout: StdioCollector { id: alertOutput }
@@ -1570,7 +1664,7 @@ Panel {
             }
           }
           ActionChip {
-            visible: card.row.kind === "button" && (card.row.altText || "") !== ""
+            visible: (card.row.kind === "button" || card.row.kind === "toggle") && (card.row.altText || "") !== ""
             label: card.row.altText || ""
             danger: true
             onClicked: root.runAction(card.row.altAct, card.row.altArg, card.row.altArg2)
@@ -1631,7 +1725,7 @@ Panel {
       id: keys
       anchors.fill: parent
       implicitHeight: column.implicitHeight
-      blocked: commandField.activeFocus || root.wifiPrompt !== "" || thresholdField.activeFocus || scratchpadField.activeFocus
+      blocked: commandField.activeFocus || filterField.activeFocus || root.wifiPrompt !== "" || thresholdField.activeFocus || scratchpadField.activeFocus
       onCloseRequested: root.activeModule !== "" ? root.closeModule() : root.close()
       onTextKey: function(text, modifiers) {
         if (root.activeModule === "shelf" && (modifiers & Qt.ControlModifier)
@@ -2133,6 +2227,52 @@ Panel {
             font.family: root.uiFont
             font.pixelSize: Style.font.bodySmall
             wrapMode: Text.Wrap
+          }
+          Text {
+            visible: (root.activeModule === "startup" || root.activeModule === "plugins") && root.moduleNotice !== ""
+            width: parent.width
+            text: root.moduleNotice
+            color: Commons.Color.urgent
+            font.family: root.uiFont
+            font.pixelSize: Style.font.bodySmall
+            wrapMode: Text.Wrap
+          }
+          TextField {
+            id: filterField
+            visible: root.activeModule === "startup" || root.activeModule === "plugins"
+            width: parent.width
+            height: Style.space(30)
+            placeholderText: root.activeModule === "plugins" ? "Search plugins" : "Search startup applications"
+            font.family: root.uiFont
+            font.pixelSize: Style.font.body
+            text: root.filterText
+            onTextChanged: if (visible && text !== root.filterText) {
+              root.filterText = text
+              root.pendingRemove = ""
+              root.selectedIndex = 0
+              root.keyboardCursor = false
+            }
+            onVisibleChanged: {
+              if (visible) {
+                root.filterText = ""
+                text = ""
+                forceActiveFocus()
+              } else {
+                text = ""
+              }
+            }
+            Keys.onUpPressed: root.moveSelection(-1)
+            Keys.onDownPressed: root.moveSelection(1)
+            Keys.onReturnPressed: if (root.rows().length > 0) root.activateSelection()
+            Keys.onEnterPressed: if (root.rows().length > 0) root.activateSelection()
+            Keys.onEscapePressed: {
+              if (root.filterText !== "") {
+                root.filterText = ""
+                text = ""
+              } else {
+                root.closeModule()
+              }
+            }
           }
           Column {
             visible: root.activeModule === "settings" && root.editedWarning !== null

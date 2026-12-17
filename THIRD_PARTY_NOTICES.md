@@ -26,4 +26,8 @@
 **RTK** - compact command output
 - See rtk-ai repository
 
+**kayra.autostart** - startup applications list, toggles and atomic writes, ported 1:1 into Vantage
+- Repository: github.com/kayracihanbaskan/omarchy-autostart
+- License: MIT, Copyright kayra
+
 This repository is not affiliated with Vorssaint. The name, the V mark and the code are this fork's own; the design credit belongs to Vorssaint.
