@@ -94,7 +94,7 @@ Panel {
     { title: "FILES", ids: ["shelf", "clipboard"] },
     { title: "TOOLS", ids: ["quick-toggles", "command-bar", "snippets", "cleanup", "ports", "input"] }
   ]
-  readonly property var utilityIds: ["clipboard", "shelf", "command-bar", "pods", "fan", "gpu-boot", "snippets", "cleanup", "ports", "apps", "startup", "plugins", "input", "settings"]
+  readonly property var utilityIds: ["clipboard", "shelf", "command-bar", "pods", "fan", "gpu-boot", "snippets", "cleanup", "ports", "apps", "startup", "plugins", "screentime", "input", "settings"]
 
   function moduleState(id) { return (root.stateData && root.stateData.modules && root.stateData.modules[id]) || ({}) }
   function moduleEnabled(id) { var m = root.moduleState(id); return m.installed !== false && m.enabled !== false }
@@ -113,6 +113,7 @@ Panel {
       "pods": "󰏖", "fan": "󰈐", "gpu-boot": "󰢮", "settings": "󰒓",
       "snippets": "󰅇", "cleanup": "󰃢", "ports": "󰈀", "apps": "󰅖", "input": "󰍽",
       "startup": "󰀹", "plugins": "󰐱",
+      "screentime": "󰥔",
       "monitor": "󰓅", "processes": "󰆍", "audio": "󰕾", "display": "󰍹"
     }
     return map[id] || "󰒓"
@@ -688,6 +689,35 @@ Panel {
           altArg: String(p.id)
         })
       }
+      return rows
+    }
+    if (root.activeModule === "screentime") {
+      var st = root.moduleData || ({})
+      if (st.error) rows.push({ glyph: "󰀦", title: String(st.error), kind: "value" })
+      rows.push({ kind: "header", title: "Today · " + (st.todayTotalText || "0m") })
+      var stApps = Array.isArray(st.apps) ? st.apps : []
+      if (stApps.length === 0) rows.push({ glyph: "󰥔", title: "No screen time yet", caption: "Focus any window to start tracking", kind: "value" })
+      for (var sa = 0; sa < stApps.length; sa++) {
+        var stApp = stApps[sa] || ({})
+        rows.push({ glyph: "󰥔", title: String(stApp.name || stApp.app || ""), caption: String(stApp.pct || 0) + "% of today", value: String(stApp.timeText || ""), kind: "value" })
+      }
+      rows.push({ kind: "header", title: "Last 7 days · " + (st.weekTotalText || "0m") })
+      var stWeek = Array.isArray(st.week) ? st.week : []
+      for (var sw = 0; sw < stWeek.length; sw++) {
+        var stDay = stWeek[sw] || ({})
+        rows.push({ glyph: stDay.isToday ? "󰃰" : "󰃭", title: String(stDay.label || "") + " · " + String(stDay.key || "").slice(5), caption: stDay.isToday ? "Today" : "", value: String(stDay.text || ""), kind: "value" })
+      }
+      rows.push({ kind: "header", title: "Insights" })
+      var stInsights = Array.isArray(st.insights) ? st.insights : []
+      for (var si = 0; si < stInsights.length; si++) {
+        var stInsight = stInsights[si] || ({})
+        rows.push({ glyph: "󰋼", title: String(stInsight.label || ""), value: String(stInsight.value || ""), kind: "value" })
+      }
+      var stYear = st.year || ({})
+      rows.push({ kind: "header", title: "This year" })
+      rows.push({ glyph: "󰃭", title: "Total", value: String(stYear.totalText || "0m"), kind: "value" })
+      rows.push({ glyph: "󰃭", title: "Active days", value: String(stYear.activeDays || 0), kind: "value" })
+      rows.push({ glyph: "󰃭", title: "Best day", value: String(stYear.bestDay || "—"), kind: "value" })
       return rows
     }
     if (root.activeModule === "quick-toggles") {

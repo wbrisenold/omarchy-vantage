@@ -16,6 +16,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from copy import deepcopy
+from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -60,6 +61,7 @@ MODULES = [
     {"id": "input", "name": "Mouse and keyboard", "category": "Hardware", "description": "Pointer acceleration and natural scroll"},
     {"id": "startup", "name": "Startup applications", "category": "Tools", "description": "Switch login apps on or off: XDG autostart and Hyprland lines"},
     {"id": "plugins", "name": "Plugins", "category": "Tools", "description": "Enable, disable and remove Omarchy shell plugins"},
+    {"id": "screentime", "name": "Screen time", "category": "Tools", "description": "Per-app screen time: today, 7-day trend, insights and yearly total"},
 ]
 
 
@@ -1162,6 +1164,140 @@ def shelf_revision(items: list) -> str:
     return sha256(json.dumps(items).encode()).hexdigest()
 
 
+SCREENTIME_HISTORY = os.path.join(CONFIG_HOME, "omarchy", "screen-time", "history.json")
+SCREENTIME_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+SCREENTIME_WEB_APP_RE = re.compile(
+    r"^((?:chrome|chromium|brave|msedge|vivaldi)-([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?))(__.*-(?:Default|Profile_[0-9]+))?$",
+    re.I)
+SCREENTIME_DNS_RE = re.compile(r"^(?:[a-z][a-z0-9-]*\.){2,}[a-z0-9_-]+$", re.I)
+
+
+def screentime_fmt(ms) -> str:
+    """Compact duration, ported from ax1g screen time Model.fmt."""
+    try:
+        ms = max(0, int(round(float(ms or 0))))
+    except (TypeError, ValueError):
+        ms = 0
+    if ms <= 0:
+        return "0m"
+    if ms < 60000:
+        return "%ds" % max(1, round(ms / 1000))
+    mins = round(ms / 60000)
+    if mins < 60:
+        return "%dm" % mins
+    hours, rest = divmod(mins, 60)
+    return "%dh" % hours if rest == 0 else "%dh %dm" % (hours, rest)
+
+
+def screentime_display_name(app) -> str:
+    """Display label, ported from ax1g screen time Model.displayName."""
+    text = str(app or "")
+    if not text:
+        return ""
+    web = SCREENTIME_WEB_APP_RE.match(text)
+    if web:
+        return web.group(2).lower()
+    if not SCREENTIME_DNS_RE.match(text):
+        return text.lower()
+    last = text.split(".")[-1]
+    return (last[:1].lower() + last[1:].lower()) if last else text.lower()
+
+
+def screentime_data() -> dict:
+    """Read ~/.config/omarchy/screen-time/history.json and build the views."""
+    try:
+        raw = json.loads(Path(SCREENTIME_HISTORY).read_text())
+    except (OSError, ValueError):
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    days = raw.get("days") if isinstance(raw.get("days"), dict) else {}
+    years = raw.get("years") if isinstance(raw.get("years"), dict) else {}
+    now = datetime.now()
+    today_key = now.strftime("%Y-%m-%d")
+    today = days.get(today_key) if isinstance(days.get(today_key), dict) else {}
+    try:
+        total = int(today.get("total") or 0)
+    except (TypeError, ValueError):
+        total = 0
+    apps_raw = today.get("apps") if isinstance(today.get("apps"), dict) else {}
+    apps = []
+    for name, ms in apps_raw.items():
+        try:
+            ms = int(ms or 0)
+        except (TypeError, ValueError):
+            ms = 0
+        if ms >= 60000:
+            apps.append({"app": str(name), "name": screentime_display_name(name), "ms": ms,
+                         "timeText": screentime_fmt(ms),
+                         "pct": round(100 * ms / total) if total > 0 else 0})
+    apps.sort(key=lambda item: item["ms"], reverse=True)
+
+    def day_total(key: str) -> int:
+        day = days.get(key)
+        if isinstance(day, dict):
+            try:
+                return int(day.get("total") or 0)
+            except (TypeError, ValueError):
+                return 0
+        archived = years.get(key[:4]) if isinstance(years.get(key[:4]), dict) else {}
+        try:
+            return int(archived.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    week = []
+    for back in range(6, -1, -1):
+        day = now.date() - timedelta(days=back)
+        key = day.strftime("%Y-%m-%d")
+        ms = day_total(key)
+        week.append({"key": key, "label": SCREENTIME_WEEKDAYS[(day.weekday() + 1) % 7],
+                     "ms": ms, "text": screentime_fmt(ms), "isToday": key == today_key})
+    week_total = sum(item["ms"] for item in week)
+
+    insights = []
+    if apps:
+        top = apps[0]
+        insights.append({"label": "Top app", "value": "%s · (%d%%) · %s" %
+                         (top["name"], top["pct"], top["timeText"])})
+    else:
+        insights.append({"label": "Top app", "value": "—"})
+    yesterday = day_total((now.date() - timedelta(days=1)).strftime("%Y-%m-%d"))
+    if yesterday > 0:
+        delta = total - yesterday
+        insights.append({"label": "vs Yesterday", "value": "%s %s" %
+                         ("-" if delta < 0 else "+", screentime_fmt(abs(delta)))})
+    else:
+        insights.append({"label": "vs Yesterday", "value": "—"})
+    busiest = max(week, key=lambda item: item["ms"]) if week else None
+    insights.append({"label": "Busiest day (7d)",
+                     "value": "%s · %s" % (busiest["label"], busiest["text"])
+                     if busiest and busiest["ms"] > 0 else "—"})
+
+    year_key = str(now.year)
+    archived = years.get(year_key) if isinstance(years.get(year_key), dict) else {}
+    totals = {}
+    for key, value in archived.items():
+        if isinstance(key, str) and key.startswith(year_key):
+            try:
+                totals[key] = int(value or 0)
+            except (TypeError, ValueError):
+                pass
+    for key, value in days.items():
+        if isinstance(key, str) and key.startswith(year_key) and isinstance(value, dict):
+            try:
+                totals[key] = int(value.get("total") or 0)
+            except (TypeError, ValueError):
+                pass
+    year_total = sum(totals.values())
+    best_day = max(totals.items(), key=lambda item: item[1]) if totals else ("", 0)
+    year = {"totalText": screentime_fmt(year_total),
+            "activeDays": sum(1 for ms in totals.values() if ms > 0),
+            "bestDay": ("%s · %s" % (best_day[0], screentime_fmt(best_day[1]))) if best_day[1] > 0 else "—"}
+    return {"todayTotalText": screentime_fmt(total), "apps": apps, "week": week,
+            "weekTotalText": screentime_fmt(week_total), "insights": insights, "year": year}
+
+
 def module_data(module: str, state: dict) -> object:
     if module == "monitor":
         return metrics()
@@ -1223,6 +1359,8 @@ def module_data(module: str, state: dict) -> object:
             return {"items": [], "error": "Could not read startup applications: %s" % error}
     if module == "plugins":
         return plugins_data()
+    if module == "screentime":
+        return screentime_data()
     if module == "quick-toggles":
         return {"toggles": [
             {"id": "idle", "label": "Keep awake", "value": state.get("quickToggles", {}).get("idle", "unknown")},

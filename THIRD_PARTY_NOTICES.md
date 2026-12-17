@@ -30,4 +30,8 @@
 - Repository: github.com/kayracihanbaskan/omarchy-autostart
 - License: MIT, Copyright kayra
 
+**agx.screen-time** - screen time tracker, model, state machine and app resolver, ported 1:1 into Vantage
+- Repository: github.com/ax1g/quickshell-screentime-plugin
+- License: MIT, Copyright agx
+
 This repository is not affiliated with Vorssaint. The name, the V mark and the code are this fork's own; the design credit belongs to Vorssaint.
