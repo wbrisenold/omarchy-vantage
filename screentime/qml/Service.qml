@@ -73,6 +73,9 @@ Item {
     property double activeStart: 0
     // Raw compositor appId; activeApp is the resolved name.
     property string rawApp: ""
+    // PID of the focused terminal, when rawApp is a terminal. Passing it to
+    // the resolver avoids launching hyprctl and rediscovering the same window.
+    property int resolvePid: 0
     property string resolveForApp: ""
     property bool resolveInFlight: false
     // Generation tokens stop stale terminal resolves misattributing.
@@ -227,6 +230,8 @@ Item {
         var tl = ToplevelManager.activeToplevel;
         var app = tl && tl.appId ? tl.appId : "";
         root.rawApp = app;
+        var pid = tl && tl.pid ? Number(tl.pid) : 0;
+        root.resolvePid = root.isTerminal(app) && isFinite(pid) && pid > 0 ? Math.floor(pid) : 0;
         root.resolveInFlight = false;
         // Paused (locked or screensaver up): keep the bucket closed.
         // Toplevel events still fire under lock; reopening here would
@@ -517,7 +522,7 @@ Item {
     // Foreground can change without compositor notice; re-resolve live.
     Timer {
         id: terminalRefreshTimer
-        interval: 5000
+        interval: 10000
         repeat: true
         running: root.ready && root.isTerminal(root.rawApp) && !root.resolveInFlight
         onTriggered: root.beginResolve()
@@ -543,7 +548,9 @@ Item {
     // sh wrapper: missing python3 still exits 0 instead of stalling to watchdog.
     Process {
         id: resolverProc
-        command: ["sh", "-c", "command -v python3 >/dev/null 2>&1 && exec python3 \"$1\" || exit 0", "sh", root.resolverPath]
+        command: root.resolvePid > 0
+            ? ["sh", "-c", "command -v python3 >/dev/null 2>&1 && exec python3 \"$1\" \"$2\" || exit 0", "sh", root.resolverPath, String(root.resolvePid)]
+            : ["sh", "-c", "command -v python3 >/dev/null 2>&1 && exec python3 \"$1\" || exit 0", "sh", root.resolverPath]
         stdout: StdioCollector {
             id: resolverOut
             waitForEnd: true
